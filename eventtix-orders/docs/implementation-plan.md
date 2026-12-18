@@ -108,3 +108,54 @@ Kế hoạch chia nhỏ công việc cho **Task 1** (Sửa lỗi phân trang, l�
   - Chạy script kiểm thử API thực tế (`Invoke-RestMethod` / `curl`) và kiểm tra dữ liệu bằng `mysql` CLI, kiểm tra UI trên trình duyệt.
 - **Điều kiện hoàn thành**:
   - 100% test tự động PASS, toàn bộ test case trong `docs/test-plan.md` đạt PASS, working tree sạch sau khi commit đúng phạm vi.
+
+---
+
+## Kế hoạch triển khai Task 4.2 – Thêm vé vào đơn có tính phí và lưu lịch sử
+
+### Thứ tự thực hiện Task 4.2 (theo 10 phần)
+
+1. **Phần 1**: Phân tích code hiện có, thiết kế bảng lịch sử & API, cập nhật tài liệu đặc tả/kế hoạch/test plan.
+2. **Phần 2 & 3**: Thiết kế bảng `order_ticket_addition_history`, tạo Entity `OrderTicketAdditionHistory`, Repository `OrderTicketAdditionHistoryRepository`, DTO `AddTicketsRequest`.
+3. **Phần 4**: Triển khai nghiệp vụ thêm vé, tính phí, khoá đồng thời (`Event -> TicketOrder`) và transaction trong `TicketOrderService`.
+4. **Phần 5**: Triển khai endpoints `POST /api/orders/{orderId}/add-tickets` và `GET /api/orders/{orderId}/ticket-addition-history` trong `TicketOrderController`.
+5. **Phần 6**: Viết và chạy bộ test Backend (Unit test JUnit 5 + MockMvc + kiểm tra rollback transaction).
+6. **Phần 7**: Triển khai giao diện thêm vé (nút `Thêm vé`, form/modal, tính phí dự kiến, kiểm tra input, xử lý lỗi/thành công).
+7. **Phần 8**: Triển khai giao diện lịch sử thêm vé (tải lịch sử từ API, hiển thị cũ → mới, thông báo khi rỗng).
+8. **Phần 9**: Kiểm thử tích hợp thực tế Backend + MySQL (`init.sql`) + React Frontend + kiểm tra đồng thời.
+9. **Phần 10**: Review code, kiểm tra `git diff` / `.gitignore` và commit.
+
+### Chi tiết từng nhóm công việc Task 4.2
+
+#### Task 4.2.1 – Entity lịch sử, Repository và DTO (`Phần 2 & 3`)
+- **Mục tiêu**: Định nghĩa bảng `order_ticket_addition_history` qua JPA (`id`, `order_id` FK + index, `previous_quantity`, `new_quantity`, `added_tickets`, `fee`, `added_date`) và DTO `AddTicketsRequest` (`JsonNode addedTickets`) để bắt chặt số nguyên.
+- **Tệp dự kiến thay đổi**:
+  - Tạo mới: `backend/src/main/java/com/eventtix/model/OrderTicketAdditionHistory.java`
+  - Tạo mới: `backend/src/main/java/com/eventtix/repository/OrderTicketAdditionHistoryRepository.java`
+  - Tạo mới: `backend/src/main/java/com/eventtix/dto/AddTicketsRequest.java`
+- **Cách kiểm thử**: Biên dịch `.\gradlew.bat compileJava` và khởi động Backend sau `init.sql` để xác nhận Hibernate tạo đúng bảng, FK và index trong MySQL (`SHOW CREATE TABLE order_ticket_addition_history`).
+- **Điều kiện hoàn thành**: Bảng `order_ticket_addition_history` tự sinh đúng cấu trúc khi khởi động Backend, không ảnh hưởng `init.sql`.
+
+#### Task 4.2.2 – Service & Controller (`Phần 4 & 5`)
+- **Mục tiêu**: Triển khai `addTickets(orderId, rawAddedTickets)` và `getTicketAdditionHistory(orderId)` với đầy đủ kiểm tra (`400/404/409`), công thức phí số nguyên chính xác, `@Transactional`, khoá `Event -> TicketOrder`, cùng 2 endpoint REST mới.
+- **Tệp dự kiến thay đổi**:
+  - Sửa: `backend/src/main/java/com/eventtix/service/TicketOrderService.java`
+  - Sửa: `backend/src/main/java/com/eventtix/controller/TicketOrderController.java`
+- **Cách kiểm thử**: Test `.\gradlew.bat test` (Unit + MockMvc cho toàn bộ nhóm A–H).
+- **Điều kiện hoàn thành**: Toàn bộ ca kiểm tra trạng thái, số vé thêm, ngày sự kiện, số lần thêm, sức chứa, làm tròn phí, lịch sử và rollback đều đạt.
+
+#### Task 4.2.3 – Frontend React Thêm vé & Lịch sử (`Phần 7 & 8`)
+- **Mục tiêu**: Bổ sung `addTicketsToOrder` và `fetchTicketAdditionHistory` trong `ordersApi.js`; hiển thị nút `Thêm vé` (chỉ cho `PENDING`), form/modal thêm vé có ước tính phí & validate `1..6`, nút/khu vực `Lịch sử thêm vé` tải trực tiếp từ Backend theo thứ tự cũ → mới.
+- **Tệp dự kiến thay đổi**:
+  - Sửa: `frontend/src/api/ordersApi.js`
+  - Sửa: `frontend/src/App.jsx`
+  - Sửa: `frontend/src/styles.css`
+- **Cách kiểm thử**: `npm run build`, thao tác trực tiếp và kiểm tra qua Vite proxy + MySQL sau `F5` reload trang.
+- **Điều kiện hoàn thành**: Build không lỗi, giao diện cập nhật `quantity`/`addedFee`/`addCount` đồng bộ từ Backend, lịch sử bền vững qua reload và không hỏng chức năng Task 4.1.
+
+#### Task 4.2.4 – Kiểm thử tích hợp & Commit (`Phần 6, 9, 10`)
+- **Mục tiêu**: Chạy toàn bộ test tự động Backend, chạy kịch bản API + MySQL + đồng thời trên dữ liệu `init.sql` sạch, kiểm tra giao diện và commit sạch phạm vi.
+- **Tệp dự kiến thay đổi**:
+  - Sửa: `backend/src/test/java/com/eventtix/service/TicketOrderServiceTest.java`
+  - Sửa: `backend/src/test/java/com/eventtix/controller/TicketOrderControllerTest.java`
+- **Điều kiện hoàn thành**: Tất cả test case Nhóm A–H (45 test case) đều PASS và được đối chiếu trên MySQL thực tế.

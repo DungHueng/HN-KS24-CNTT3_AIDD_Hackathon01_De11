@@ -1,5 +1,7 @@
 package com.eventtix.controller;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -9,6 +11,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.eventtix.exception.ApiException;
 import com.eventtix.exception.GlobalExceptionHandler;
 import com.eventtix.model.OrderStatus;
+import com.eventtix.model.OrderTicketAdditionHistory;
 import com.eventtix.model.TicketOrder;
 import com.eventtix.model.TicketType;
 import com.eventtix.service.TicketOrderService;
@@ -89,5 +92,50 @@ class TicketOrderControllerTest {
             .content("{broken"))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.error").value("Invalid JSON payload"));
+  }
+
+  @Test
+  void addTicketsAndHistoryEndpointsReturnExpectedJson() throws Exception {
+    TicketOrder updated = new TicketOrder();
+    updated.setId(7L);
+    updated.setQuantity(10);
+    updated.setTicketAmount(3_000_000);
+    updated.setAddedFee(1_850_000);
+    updated.setAddCount(1);
+    updated.setStatus(OrderStatus.PENDING);
+
+    OrderTicketAdditionHistory entry = new OrderTicketAdditionHistory();
+    entry.setId(1L);
+    entry.setOrderId(7L);
+    entry.setPreviousQuantity(6);
+    entry.setNewQuantity(10);
+    entry.setAddedTickets(4);
+    entry.setFee(1_850_000);
+    entry.setAddedDate(LocalDate.of(2026, 12, 19));
+
+    when(orderService.addTickets(eq(7L), any()))
+        .thenReturn(Map.of("order", updated, "fee", 1_850_000, "history", List.of(entry)));
+    when(orderService.getTicketAdditionHistory(7L))
+        .thenReturn(Map.of("orderId", 7L, "history", List.of(entry)));
+
+    mockMvc.perform(post("/api/orders/7/add-tickets")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"addedTickets\":4}"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.order.quantity").value(10))
+        .andExpect(jsonPath("$.order.addedFee").value(1850000))
+        .andExpect(jsonPath("$.fee").value(1850000))
+        .andExpect(jsonPath("$.history[0].addedTickets").value(4));
+
+    mockMvc.perform(get("/api/orders/7/ticket-addition-history"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.orderId").value(7))
+        .andExpect(jsonPath("$.history[0].previousQuantity").value(6))
+        .andExpect(jsonPath("$.history[0].newQuantity").value(10));
+
+    mockMvc.perform(post("/api/orders/7/add-tickets")
+            .contentType(MediaType.APPLICATION_FORM_URLENCODED))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.error").value("Request body must use application/json"));
   }
 }

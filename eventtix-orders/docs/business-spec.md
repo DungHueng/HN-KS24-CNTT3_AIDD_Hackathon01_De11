@@ -1,6 +1,6 @@
 # Đặc tả nghiệp vụ (Business Specification) – EventTix Orders
 
-Tài liệu đặc tả nghiệp vụ nền tảng của hệ thống `eventtix-orders` và phạm vi chi tiết của **Task 1** (Sửa lỗi phân trang, lọc loại vé, huỷ đơn vé).
+Tài liệu đặc tả nghiệp vụ nền tảng của hệ thống `eventtix-orders`, phạm vi chi tiết của **Task 4.1** (Sửa lỗi phân trang, lọc loại vé, huỷ đơn vé) và **Task 4.2** (Thêm vé vào đơn `PENDING` có tính phí và lưu lịch sử MySQL).
 
 ---
 
@@ -44,11 +44,11 @@ Tài liệu đặc tả nghiệp vụ nền tảng của hệ thống `eventtix-
 
 Hệ thống có 3 trạng thái đơn vé:
 
-| Trạng thái | Ý nghĩa | Giữ sức chứa | Chuyển trạng thái hợp lệ (Task 1) |
+| Trạng thái | Ý nghĩa | Giữ sức chứa | Chuyển trạng thái / Thao tác hợp lệ |
 |---|---|---|---|
-| `PENDING` | Chờ thanh toán (mặc định khi tạo đơn) | Có | → `CANCELLED` (qua chức năng huỷ đơn nếu đủ điều kiện) |
-| `PAID` | Đã thanh toán | Có | Không được huỷ trong phạm vi Task 1 (`409`) |
-| `CANCELLED` | Đã huỷ | Không | Trạng thái kết thúc; không được huỷ lại (`409`) |
+| `PENDING` | Chờ thanh toán (mặc định khi tạo đơn) | Có | → `CANCELLED` (huỷ đơn); được phép thêm vé nếu đủ điều kiện |
+| `PAID` | Đã thanh toán | Có | Không được huỷ và không được thêm vé (`409`) |
+| `CANCELLED` | Đã huỷ | Không | Trạng thái kết thúc; không được huỷ lại và không được thêm vé (`409`) |
 
 ---
 
@@ -109,7 +109,54 @@ Hệ thống có 3 trạng thái đơn vé:
 
 ---
 
-## 7. Các quy tắc tự quyết định khi đề bài chưa quy định
+## 7. Đặc tả chi tiết Task 4.2 – Thêm vé có tính phí và lưu lịch sử
+
+### 7.1. Điều kiện cho phép thêm vé
+- **Trạng thái đơn**: Chỉ đơn `PENDING` được thêm vé (`404` nếu không thấy đơn; `409` nếu `PAID` hoặc `CANCELLED`).
+- **Số vé thêm (`addedTickets`)**: Bắt buộc, phải là số nguyên trong khoảng `1..6` (`400` nếu thiếu, bằng `0`, âm, `> 6`, số thập phân như `1.5`, hoặc chuỗi không hợp lệ). Giới hạn `6` chỉ áp dụng cho số vé thêm trong một lần; tổng `quantity` của đơn sau khi thêm không bị chặn ở mức `6` mà chỉ giới hạn bởi sức chứa còn lại.
+- **Ngày sự kiện**: Phải thoả `eventDate > TODAY` (đọc từ `EVENTTIX_TODAY` qua `SystemDateProvider`). Nếu `eventDate <= TODAY` (diễn ra hôm nay hoặc đã qua) → `409 Conflict`.
+- **Giới hạn số lần thêm**: Mỗi đơn chỉ được thêm vé tối đa `2` lần dựa trên `addCount` (`0` → lần 1, `1` → lần 2, `>= 2` → `409 Conflict`). Yêu cầu thất bại không làm tăng `addCount`.
+- **Sức chứa và đồng thời**:
+  - Sử dụng `@Transactional` và khoá bi quan theo đúng thứ tự `Event` (`PESSIMISTIC_WRITE`) → `TicketOrder` (`PESSIMISTIC_WRITE`).
+  - `currentHeldTickets` là tổng `quantity` của các đơn `PENDING` và `PAID` cùng `eventId` và `ticketType` (đã bao gồm `quantity` hiện tại của đơn đang thao tác; không tính đơn `CANCELLED`).
+  - Điều kiện hợp lệ: `currentHeldTickets + addedTickets <= capacityFor(ticketType)` (cho phép khi bằng đúng sức chứa; vượt quá → `409 Conflict`, rollback toàn bộ, không đổi `quantity`, `addedFee`, `addCount` và không ghi lịch sử).
+
+### 7.2. Quy tắc tính phí thêm vé
+- Mỗi lần thêm vé tính phí độc lập dựa trên `ticketPrice = event.priceFor(order.getTicketType())`:
+  - `2` vé đầu tiên trong lần thêm: tính `100%` giá vé.
+  - Từ vé thứ `3` trở đi trong lần thêm: giảm `15%` giá vé (làm tròn xuống phần nguyên VND cho từng vé giảm).
+- Công thức tính bằng số nguyên:
+  - `discountedUnitPrice = (int) (((long) ticketPrice * 85L) / 100L)`
+  - `fee = Math.min(addedTickets, 2) * ticketPrice + Math.max(addedTickets - 2, 0) * discountedUnitPrice`
+- Ví dụ chuẩn hoá: Đơn `STANDARD`, giá `500.000` VND, thêm `4` vé → `2 * 500.000 + 2 * 425.000 = 1.850.000` VND.
+
+### 7.3. Cập nhật đơn và lưu lịch sử MySQL (`order_ticket_addition_history`)
+- Khi hợp lệ (trong cùng transaction):
+  - `quantity = previousQuantity + addedTickets`
+  - `addCount = addCount + 1`
+  - `addedFee = addedFee + fee`
+  - Giữ nguyên `ticketAmount`, `status`, `ticketType`, `event`.
+- Bảng lịch sử `order_ticket_addition_history` (Hibernate `ddl-auto=update` tự tạo lại mỗi khi `init.sql` reset DB):
+  - `id` (`BIGINT AUTO_INCREMENT PRIMARY KEY`)
+  - `order_id` (`BIGINT NOT NULL`, FK `fk_addition_history_order` → `ticket_orders(id)`, index `idx_addition_history_order_id`)
+  - `previous_quantity` (`INT NOT NULL`)
+  - `new_quantity` (`INT NOT NULL`)
+  - `added_tickets` (`INT NOT NULL`)
+  - `fee` (`INT NOT NULL`)
+  - `added_date` (`DATE NOT NULL`, lưu giá trị `TODAY`)
+- Mỗi lần thêm thành công tạo đúng `1` bản ghi lịch sử; nếu thêm thất bại hoặc lưu lịch sử lỗi thì toàn bộ transaction rollback.
+
+### 7.4. API mới cho Task 4.2
+- `POST /api/orders/{orderId}/add-tickets`:
+  - Request: `{ "addedTickets": 4 }`
+  - Response `200 OK`: `{ "order": <TicketOrder>, "fee": <int>, "history": [<OrderTicketAdditionHistory>...] }` (lịch sử sắp xếp từ cũ đến mới theo `id ASC`).
+- `GET /api/orders/{orderId}/ticket-addition-history`:
+  - `404` nếu đơn không tồn tại.
+  - `200 OK`: `{ "orderId": <orderId>, "history": [...] }` (danh sách rỗng `[]` nếu chưa có lịch sử, sắp xếp từ cũ đến mới theo `id ASC`).
+
+---
+
+## 8. Các quy tắc tự quyết định khi đề bài chưa quy định
 
 1. **Thiết kế API huỷ đơn**: Dùng `POST /api/orders/{id}/cancel`, trả `200 OK` với payload `{ "order": ... }`. Lý do: nhất quán với các endpoint REST hiện có (`/api/orders`) và đã được `CorsConfig` cho phép (`POST`), đồng thời thể hiện rõ đây là chuyển trạng thái nghiệp vụ chứ không phải xoá tài nguyên (`DELETE`).
 2. **Tham số lọc `status` và `ticketType`**: Phân biệt chữ hoa đúng theo tên enum (`STANDARD`, `VIP`, `PENDING`, `PAID`, `CANCELLED`). Truyền chuỗi rỗng `""` tương đương không lọc (lấy tất cả); truyền giá trị sai (kể cả chữ thường như `vip` hay giá trị lạ) trả `400 Bad Request`.
@@ -119,9 +166,14 @@ Hệ thống có 3 trạng thái đơn vé:
 6. **Xác nhận và thông báo khi huỷ đơn trên Frontend**: Dùng hộp thoại xác nhận chuẩn (`window.confirm`) với nội dung ghi rõ mã đơn và tên khách/sự kiện trước khi gọi `POST /api/orders/{id}/cancel`.
 7. **Quy định kiểm tra tên khách hàng khi tạo đơn**: `customerName` sau khi `trim()` phải không rỗng và có độ dài `<= 100` ký tự (khớp cột `VARCHAR(100)` trong MySQL, tránh lỗi DB 500 khi nhập quá dài).
 
+8. **Kiểm tra số nguyên nghiêm ngặt cho `addedTickets` trong JSON**: Sử dụng `JsonNode` trong `AddTicketsRequest` để kiểm tra `isNumber() && isIntegralNumber()` thay vì để Jackson mặc định ép số thập phân như `1.5` thành `1`. Mọi giá trị thập phân (`1.5`), chuỗi (`"2"`, `"abc"`), `null` hoặc thiếu trường đều trả `400 Bad Request`.
+9. **Thứ tự sắp xếp lịch sử thêm vé**: Sắp xếp theo `id ASC` (đồng bộ thứ tự thời gian tạo tăng dần từ cũ đến mới ngay cả khi nhiều lần thêm diễn ra trong cùng ngày `TODAY`).
+10. **Cơ chế tạo bảng lịch sử sau `init.sql`**: Tận dụng JPA Entity `OrderTicketAdditionHistory` kết hợp `spring.jpa.hibernate.ddl-auto=update` có sẵn trong `application.properties` để bảng `order_ticket_addition_history` tự động được tạo lại sau mỗi lần chạy `database/init.sql` mà không làm thay đổi dữ liệu/cấu trúc trong `init.sql`.
+11. **Đơn mẫu #9 và #20 trong `init.sql`**: Trong `init.sql`, đơn #9 (`add_count=2`, `added_fee=600000`) và #20 (`add_count=1`, `added_fee=400000`) được nạp sẵn không kèm dòng lịch sử; vì vậy `GET /api/orders/{id}/ticket-addition-history` ban đầu trả `[]`, đơn #9 vẫn bị chặn thêm lần 3 (`409`), và đơn #20 được thêm tiếp 1 lần (`addCount` thành `2`) và ghi nhận lịch sử từ lần thêm mới đó.
+
 ---
 
-## 8. Bảng tổng hợp các trường hợp lỗi và mã HTTP
+## 9. Bảng tổng hợp các trường hợp lỗi và mã HTTP
 
 | Trường hợp lỗi | Mã HTTP | Phản hồi mẫu |
 |---|---|---|
@@ -136,3 +188,8 @@ Hệ thống có 3 trạng thái đơn vé:
 | Tạo đơn vượt sức chứa loại vé tương ứng | `409` | `{"error": "Not enough STANDARD seats left for this event"}` |
 | Huỷ đơn không ở trạng thái `PENDING` (`PAID` hoặc `CANCELLED`) | `409` | `{"error": "Only PENDING orders can be cancelled"}` |
 | Huỷ đơn khi `eventDate - TODAY < 3` ngày | `409` | `{"error": "Orders can only be cancelled at least 3 days before the event"}` |
+| `addedTickets` thiếu, `<= 0`, `> 6`, số thập phân hoặc không phải số nguyên | `400` | `{"error": "addedTickets must be a whole number from 1 to 6"}` |
+| Thêm vé cho đơn không ở trạng thái `PENDING` (`PAID` / `CANCELLED`) | `409` | `{"error": "Only PENDING orders can add tickets"}` |
+| Thêm vé khi `eventDate <= TODAY` | `409` | `{"error": "Cannot add tickets on or after the event date"}` |
+| Thêm vé khi `addCount >= 2` | `409` | `{"error": "Tickets can be added at most 2 times per order"}` |
+| Thêm vé vượt sức chứa còn lại của sự kiện & loại vé | `409` | `{"error": "Not enough VIP seats left for this event"}` |
