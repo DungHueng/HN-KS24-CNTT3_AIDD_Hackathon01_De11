@@ -1,0 +1,339 @@
+diff --git a/backend/src/main/java/com/eventtix/controller/TicketOrderController.java b/backend/src/main/java/com/eventtix/controller/TicketOrderController.java
+index 2b45e4b..67a1152 100644
+--- a/backend/src/main/java/com/eventtix/controller/TicketOrderController.java
++++ b/backend/src/main/java/com/eventtix/controller/TicketOrderController.java
+@@ -1,5 +1,6 @@
+ package com.eventtix.controller;
+ 
++import com.eventtix.dto.AddTicketsRequest;
+ import com.eventtix.dto.CreateOrderRequest;
+ import com.eventtix.model.TicketOrder;
+ import com.eventtix.service.TicketOrderService;
+@@ -20,9 +21,15 @@ public class TicketOrderController {
+   @GetMapping
+   public Map<String, Object> listOrders(
+       @RequestParam(required = false) String status,
+-      @RequestParam(defaultValue = "1") int page,
+-      @RequestParam(defaultValue = "10") int size) {
+-    return orderService.listOrders(status, page, size);
++      @RequestParam(required = false) String ticketType,
++      @RequestParam(required = false) String page,
++      @RequestParam(required = false) String size) {
++    return orderService.listOrders(status, ticketType, page, size);
++  }
++
++  @GetMapping("/{id}")
++  public Map<String, Object> getOrderDetail(@PathVariable Long id) {
++    return orderService.getOrderDetail(id);
+   }
+ 
+   @PostMapping
+@@ -30,4 +37,17 @@ public class TicketOrderController {
+     TicketOrder created = orderService.createOrder(request);
+     return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("order", created));
+   }
++
++  @PostMapping("/{id}/cancel")
++  public Map<String, TicketOrder> cancelOrder(@PathVariable Long id) {
++    return Map.of("order", orderService.cancelOrder(id));
++  }
++
++  @PostMapping("/{id}/add-tickets")
++  public Map<String, Object> addTickets(
++      @PathVariable Long id,
++      @RequestBody(required = false) AddTicketsRequest request) {
++    Integer addedTickets = request != null ? request.getAddedTickets() : null;
++    return orderService.addTickets(id, addedTickets);
++  }
+ }
+diff --git a/backend/src/main/java/com/eventtix/dto/AddTicketsRequest.java b/backend/src/main/java/com/eventtix/dto/AddTicketsRequest.java
+new file mode 100644
+index 0000000..ce648d1
+--- /dev/null
++++ b/backend/src/main/java/com/eventtix/dto/AddTicketsRequest.java
+@@ -0,0 +1,8 @@
++package com.eventtix.dto;
++
++public class AddTicketsRequest {
++  private Integer addedTickets;
++
++  public Integer getAddedTickets() { return addedTickets; }
++  public void setAddedTickets(Integer addedTickets) { this.addedTickets = addedTickets; }
++}
+diff --git a/backend/src/main/java/com/eventtix/model/TicketAddition.java b/backend/src/main/java/com/eventtix/model/TicketAddition.java
+new file mode 100644
+index 0000000..ba7247c
+--- /dev/null
++++ b/backend/src/main/java/com/eventtix/model/TicketAddition.java
+@@ -0,0 +1,51 @@
++package com.eventtix.model;
++
++import jakarta.persistence.*;
++import java.time.LocalDate;
++
++@Entity
++@Table(name = "ticket_additions")
++public class TicketAddition {
++  @Id
++  @GeneratedValue(strategy = GenerationType.IDENTITY)
++  private Long id;
++
++  @Column(name = "order_id", nullable = false)
++  private Long orderId;
++
++  @Column(name = "old_quantity", nullable = false)
++  private int oldQuantity;
++
++  @Column(name = "new_quantity", nullable = false)
++  private int newQuantity;
++
++  @Column(name = "added_tickets", nullable = false)
++  private int addedTickets;
++
++  @Column(nullable = false)
++  private int fee;
++
++  @Column(name = "created_at", nullable = false)
++  private LocalDate createdAt;
++
++  public Long getId() { return id; }
++  public void setId(Long id) { this.id = id; }
++
++  public Long getOrderId() { return orderId; }
++  public void setOrderId(Long orderId) { this.orderId = orderId; }
++
++  public int getOldQuantity() { return oldQuantity; }
++  public void setOldQuantity(int oldQuantity) { this.oldQuantity = oldQuantity; }
++
++  public int getNewQuantity() { return newQuantity; }
++  public void setNewQuantity(int newQuantity) { this.newQuantity = newQuantity; }
++
++  public int getAddedTickets() { return addedTickets; }
++  public void setAddedTickets(int addedTickets) { this.addedTickets = addedTickets; }
++
++  public int getFee() { return fee; }
++  public void setFee(int fee) { this.fee = fee; }
++
++  public LocalDate getCreatedAt() { return createdAt; }
++  public void setCreatedAt(LocalDate createdAt) { this.createdAt = createdAt; }
++}
+diff --git a/backend/src/main/java/com/eventtix/repository/TicketAdditionRepository.java b/backend/src/main/java/com/eventtix/repository/TicketAdditionRepository.java
+new file mode 100644
+index 0000000..cd14d8e
+--- /dev/null
++++ b/backend/src/main/java/com/eventtix/repository/TicketAdditionRepository.java
+@@ -0,0 +1,9 @@
++package com.eventtix.repository;
++
++import com.eventtix.model.TicketAddition;
++import java.util.List;
++import org.springframework.data.jpa.repository.JpaRepository;
++
++public interface TicketAdditionRepository extends JpaRepository<TicketAddition, Long> {
++  List<TicketAddition> findByOrderIdOrderByIdAsc(Long orderId);
++}
+diff --git a/backend/src/main/java/com/eventtix/service/TicketOrderService.java b/backend/src/main/java/com/eventtix/service/TicketOrderService.java
+index e5d301e..473cba7 100644
+--- a/backend/src/main/java/com/eventtix/service/TicketOrderService.java
++++ b/backend/src/main/java/com/eventtix/service/TicketOrderService.java
+@@ -4,33 +4,47 @@ import com.eventtix.dto.CreateOrderRequest;
+ import com.eventtix.exception.ApiException;
+ import com.eventtix.model.Event;
+ import com.eventtix.model.OrderStatus;
++import com.eventtix.model.TicketAddition;
+ import com.eventtix.model.TicketOrder;
+ import com.eventtix.model.TicketType;
+ import com.eventtix.repository.EventRepository;
++import com.eventtix.repository.TicketAdditionRepository;
+ import com.eventtix.repository.TicketOrderRepository;
+ import java.time.LocalDate;
++import java.time.temporal.ChronoUnit;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.stereotype.Service;
++import org.springframework.transaction.annotation.Transactional;
+ 
+ @Service
+ public class TicketOrderService {
+   public static final int MAX_TICKETS_PER_ORDER = 6;
++  public static final int DEFAULT_PAGE_SIZE = 10;
++  public static final int MAX_PAGE_SIZE = 50;
++  public static final int MIN_DAYS_BEFORE_CANCEL = 3;
++  public static final int MAX_ADDED_TICKETS = 6;
++  public static final int MAX_ADD_COUNT = 2;
++  public static final int FULL_PRICE_ADDED_TICKETS = 2;
++  public static final int ADDED_TICKET_DISCOUNT_PERCENT = 15;
+   private static final List<OrderStatus> HOLDING_STATUSES = List.of(OrderStatus.PENDING, OrderStatus.PAID);
+ 
+   private final TicketOrderRepository orderRepository;
+   private final EventRepository eventRepository;
++  private final TicketAdditionRepository additionRepository;
+   private final String configuredToday;
+ 
+   public TicketOrderService(
+       TicketOrderRepository orderRepository,
+       EventRepository eventRepository,
++      TicketAdditionRepository additionRepository,
+       @Value("${eventtix.today:2026-12-19}") String configuredToday) {
+     this.orderRepository = orderRepository;
+     this.eventRepository = eventRepository;
++    this.additionRepository = additionRepository;
+     this.configuredToday = configuredToday;
+   }
+ 
+@@ -38,6 +52,21 @@ public class TicketOrderService {
+     return LocalDate.parse(configuredToday);
+   }
+ 
++  private int parsePageNumber(String rawValue, String fieldName, int defaultValue, int minValue, int maxValue) {
++    if (rawValue == null || rawValue.isEmpty()) {
++      return defaultValue;
++    }
++    if (!rawValue.matches("^\\d+$")) {
++      throw new ApiException(HttpStatus.BAD_REQUEST, fieldName + " must be a whole number");
++    }
++    // a very large page number is still a number: it is simply past the last page
++    int value = rawValue.length() > 9 ? Integer.MAX_VALUE : Integer.parseInt(rawValue);
++    if (value < minValue || value > maxValue) {
++      throw new ApiException(HttpStatus.BAD_REQUEST, fieldName + " must be between " + minValue + " and " + maxValue);
++    }
++    return value;
++  }
++
+   private TicketType parseTicketType(String rawTicketType) {
+     try {
+       return TicketType.valueOf(rawTicketType);
+@@ -50,7 +79,7 @@ public class TicketOrderService {
+     return eventRepository.findAllByOrderByIdAsc();
+   }
+ 
+-  public Map<String, Object> listOrders(String statusFilter, int page, int size) {
++  public Map<String, Object> listOrders(String statusFilter, String ticketTypeFilter, String rawPage, String rawSize) {
+     OrderStatus status = null;
+     if (statusFilter != null && !statusFilter.isEmpty()) {
+       try {
+@@ -59,29 +88,50 @@ public class TicketOrderService {
+         throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid status filter");
+       }
+     }
++    TicketType ticketType = null;
++    if (ticketTypeFilter != null && !ticketTypeFilter.isEmpty()) {
++      ticketType = parseTicketType(ticketTypeFilter);
++    }
++    int page = parsePageNumber(rawPage, "page", 1, 1, Integer.MAX_VALUE);
++    int size = parsePageNumber(rawSize, "size", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
+ 
+     List<TicketOrder> orders = orderRepository.findAllByOrderByIdAsc();
+     if (status != null) {
+       final OrderStatus targetStatus = status;
+       orders = orders.stream().filter(o -> o.getStatus() == targetStatus).toList();
+     }
++    if (ticketType != null) {
++      final TicketType targetType = ticketType;
++      orders = orders.stream().filter(o -> o.getTicketType() == targetType).toList();
++    }
+ 
+     int totalItems = orders.size();
+-    int totalPages = totalItems / size;
+-    int currentPage = Math.min(page, Math.max(totalPages, 1));
+-    int fromIndex = (currentPage - 1) * size;
+-    int toIndex = Math.min(fromIndex + size, totalItems);
+-    List<TicketOrder> pageItems = orders.subList(fromIndex, toIndex);
++    int totalPages = (int) Math.ceil(totalItems / size);
++    long fromIndex = (long) (page - 1) * size;
++    List<TicketOrder> pageItems = fromIndex >= totalItems
++        ? List.of()
++        : orders.subList((int) fromIndex, (int) Math.min(fromIndex + size, totalItems));
+ 
+     Map<String, Object> result = new LinkedHashMap<>();
+     result.put("orders", pageItems);
+-    result.put("page", currentPage);
++    result.put("page", page);
+     result.put("size", size);
+     result.put("totalItems", totalItems);
+     result.put("totalPages", totalPages);
+     return result;
+   }
+ 
++  private TicketOrder findOrder(Long orderId) {
++    return orderRepository.findById(orderId)
++        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Order not found"));
++  }
++
++  public Map<String, Object> getOrderDetail(Long orderId) {
++    TicketOrder order = findOrder(orderId);
++    List<TicketAddition> history = additionRepository.findByOrderIdOrderByIdAsc(orderId);
++    return Map.of("order", order, "history", history);
++  }
++
+   /** Tickets held by PENDING and PAID orders of one event and one ticket type. */
+   private int countHeldTickets(Long eventId, TicketType ticketType) {
+     return orderRepository.findByEventIdAndTicketTypeAndStatusIn(eventId, ticketType, HOLDING_STATUSES).stream()
+@@ -119,4 +169,64 @@ public class TicketOrderService {
+     order.setStatus(OrderStatus.PENDING);
+     return orderRepository.save(order);
+   }
++
++  @Transactional
++  public TicketOrder cancelOrder(Long orderId) {
++    TicketOrder order = orderRepository.findById(orderId).get();
++    if (order.getStatus() != OrderStatus.PENDING) {
++      throw new ApiException(HttpStatus.CONFLICT, "Only PENDING orders can be cancelled");
++    }
++    long daysBeforeEvent = ChronoUnit.DAYS.between(getToday(), order.getEvent().getEventDate());
++    if (daysBeforeEvent < MIN_DAYS_BEFORE_CANCEL) {
++      throw new ApiException(HttpStatus.CONFLICT, "Orders can only be cancelled at least 3 days before the event");
++    }
++    order.setStatus(OrderStatus.CANCELLED);
++    return orderRepository.save(order);
++  }
++
++  @Transactional
++  public Map<String, Object> addTickets(Long orderId, Integer addedTickets) {
++    if (addedTickets == null || addedTickets < 1 || addedTickets > MAX_ADDED_TICKETS) {
++      throw new ApiException(HttpStatus.BAD_REQUEST, "addedTickets must be a whole number from 1 to 6");
++    }
++    TicketOrder order = findOrder(orderId);
++    if (order.getStatus() != OrderStatus.PENDING) {
++      throw new ApiException(HttpStatus.CONFLICT, "Only PENDING orders can get more tickets");
++    }
++    Event event = order.getEvent();
++    LocalDate today = getToday();
++    if (!event.getEventDate().isAfter(today)) {
++      throw new ApiException(HttpStatus.CONFLICT, "The event takes place today or is already over");
++    }
++    if (order.getAddCount() >= MAX_ADD_COUNT) {
++      throw new ApiException(HttpStatus.CONFLICT, "Tickets can be added at most 2 times");
++    }
++    int heldTickets = countHeldTickets(event.getId(), order.getTicketType());
++    if (heldTickets + addedTickets > event.capacityFor(order.getTicketType())) {
++      throw new ApiException(HttpStatus.CONFLICT, "Not enough " + order.getTicketType() + " seats left for this event");
++    }
++
++    int ticketPrice = event.priceFor(order.getTicketType());
++    int fee = ticketPrice * addedTickets;
++    if (addedTickets > FULL_PRICE_ADDED_TICKETS) {
++      fee -= ticketPrice * ADDED_TICKET_DISCOUNT_PERCENT / 100;
++    }
++    int oldQuantity = order.getQuantity();
++    order.setQuantity(oldQuantity + addedTickets);
++    order.setAddCount(order.getAddCount() + 1);
++    order.setAddedFee(order.getAddedFee() + fee);
++    TicketOrder saved = orderRepository.save(order);
++
++    TicketAddition addition = new TicketAddition();
++    addition.setOrderId(orderId);
++    addition.setOldQuantity(oldQuantity);
++    addition.setNewQuantity(oldQuantity + addedTickets);
++    addition.setAddedTickets(addedTickets);
++    addition.setFee(fee);
++    addition.setCreatedAt(today);
++    additionRepository.save(addition);
++
++    List<TicketAddition> history = additionRepository.findByOrderIdOrderByIdAsc(orderId);
++    return Map.of("order", saved, "fee", fee, "history", history);
++  }
+ }
