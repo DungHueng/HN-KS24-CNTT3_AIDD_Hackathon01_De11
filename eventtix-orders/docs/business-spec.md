@@ -1,0 +1,138 @@
+# Đặc tả nghiệp vụ (Business Specification) – EventTix Orders
+
+Tài liệu đặc tả nghiệp vụ nền tảng của hệ thống `eventtix-orders` và phạm vi chi tiết của **Task 1** (Sửa lỗi phân trang, lọc loại vé, huỷ đơn vé).
+
+---
+
+## 1. Tổng quan nghiệp vụ
+
+`eventtix-orders` là hệ thống quản lý đơn đặt vé cho các sự kiện (ca nhạc, hội thảo, sự kiện cộng đồng...). Nhân viên sử dụng hệ thống để xem danh sách sự kiện, tạo đơn đặt vé, tra cứu/lọc/phân trang đơn vé và huỷ đơn vé khi đủ điều kiện.
+
+---
+
+## 2. Ngày hệ thống (`TODAY`)
+
+- Hệ thống vận hành theo ngày chuẩn `TODAY` được cấu hình qua biến môi trường `EVENTTIX_TODAY` trong `eventtix-orders/.env` (giá trị hiện tại: `2026-12-19`).
+- Không được thay đổi giá trị trong `.env` và không được viết cứng ngày `2026-12-19` trong mã nghiệp vụ.
+- Toàn bộ phép so sánh ngày (kiểm tra sự kiện đã diễn ra, tính số ngày trước sự kiện để huỷ đơn) đều lấy ngày từ bộ cung cấp ngày hệ thống tập trung (đồng bộ với `GET /api/health`).
+
+---
+
+## 3. Sự kiện, loại vé và tiền vé
+
+### 3.1. Sự kiện (`events`)
+- Mỗi sự kiện có `id`, `name`, `eventDate` (ngày diễn ra), `startTime`, giá và sức chứa riêng cho từng loại vé, cùng cờ `rescheduled` (`BOOLEAN`).
+- `rescheduled = true` (`1` trong MySQL) nghĩa là ban tổ chức đã đổi giờ diễn ra sự kiện sau khi mở bán. Không được tự ý sửa dữ liệu `rescheduled` trong `database/init.sql`.
+
+### 3.2. Loại vé (`TicketType`)
+- Có đúng 2 loại vé hợp lệ:
+  - `STANDARD`: sử dụng `standardPrice` và `standardCapacity`.
+  - `VIP`: sử dụng `vipPrice` và `vipCapacity`.
+- Mỗi đơn vé chỉ áp dụng cho một loại vé duy nhất (`STANDARD` hoặc `VIP`).
+
+### 3.3. Tiền vé
+- Toàn bộ tiền tệ sử dụng **số nguyên VND** (`int`).
+- `quantity`: số lượng vé hiện tại của đơn (khi tạo mới: số nguyên từ `1` đến `6`).
+- `ticketAmount`: tiền vé tại thời điểm tạo đơn = `quantity_lúc_tạo * đơn_giá_loại_vé`. **Không được ghi đè `ticketAmount`** khi có nghiệp vụ thêm vé về sau.
+- `addedFee`: tổng tiền của các lần thêm vé (mặc định `0` khi tạo mới).
+- Tiền vé cuối cùng trước giảm giá (hiển thị cột "Tạm tính"): `ticketAmount + addedFee`.
+- Các cột mở rộng đã có sẵn trong bảng `ticket_orders` (`add_count`, `added_fee`, `discount_code`, `discount`, `final_amount`, `paid_date`, `refund_amount`) được giữ nguyên cấu trúc và giá trị mặc định khi tạo đơn mới.
+
+---
+
+## 4. Các trạng thái đơn vé (`OrderStatus`)
+
+Hệ thống có 3 trạng thái đơn vé:
+
+| Trạng thái | Ý nghĩa | Giữ sức chứa | Chuyển trạng thái hợp lệ (Task 1) |
+|---|---|---|---|
+| `PENDING` | Chờ thanh toán (mặc định khi tạo đơn) | Có | → `CANCELLED` (qua chức năng huỷ đơn nếu đủ điều kiện) |
+| `PAID` | Đã thanh toán | Có | Không được huỷ trong phạm vi Task 1 (`409`) |
+| `CANCELLED` | Đã huỷ | Không | Trạng thái kết thúc; không được huỷ lại (`409`) |
+
+---
+
+## 5. Quy tắc sức chứa và xử lý đồng thời
+
+- **Số vé đang giữ** của một cặp `(eventId, ticketType)` bằng tổng `quantity` của tất cả các đơn có trạng thái thuộc `{PENDING, PAID}`.
+- Đơn `CANCELLED` **không** được tính vào số vé đang giữ; khi đơn `PENDING` bị huỷ thành `CANCELLED`, chỗ được giải phóng ngay lập tức cho các đơn mới.
+- Sức chứa `STANDARD` và `VIP` của cùng một sự kiện được tính **độc lập**.
+- Tổng số vé đang giữ sau khi tạo mới hoặc cập nhật không được vượt quá `capacityFor(ticketType)`. Nếu vượt quá → trả `409 Conflict`.
+- **An toàn đồng thời (Concurrency)**:
+  - Khi hai nhân viên tạo đơn cùng lúc (hoặc một người tạo đơn trong khi người khác thao tác trên cùng sự kiện), dịch vụ phải thực thi trong transaction (`@Transactional`) và khoá bi quan bản ghi `Event` (`SELECT ... FOR UPDATE` / `LockModeType.PESSIMISTIC_WRITE`) trước khi đếm số vé đang giữ và lưu đơn.
+  - Điều này đảm bảo hai request đồng thời vào cùng sự kiện được tuần tự hoá ở tầng DB, không bao giờ xảy ra vượt sức chứa (oversell).
+
+---
+
+## 6. Đặc tả chi tiết Task 1
+
+### 6.1. Sửa lỗi phân trang (`GET /api/orders`)
+- Sắp xếp đơn vé theo thứ tự xác định (`id ASC`) để không trùng lặp và không bỏ sót bản ghi giữa các trang.
+- Tham số:
+  - `page`: số nguyên bắt đầu từ `1` (mặc định `1` nếu không truyền hoặc rỗng).
+  - `size`: số nguyên trong khoảng `1..50` (mặc định `10` nếu không truyền hoặc rỗng).
+- Quy tắc kiểm tra:
+  - `page` không phải số nguyên hoặc `page < 1` → `400 Bad Request`.
+  - `size` không phải số nguyên hoặc `size < 1` hoặc `size > 50` → `400 Bad Request`.
+- Quy tắc tính toán:
+  - `totalItems`: tổng số đơn thoả mãn bộ lọc.
+  - `totalPages = totalItems == 0 ? 0 : (int) Math.ceil((double) totalItems / size)` (tránh phép chia nguyên làm mất phần dư).
+  - Nếu `page > totalPages` (bao gồm cả khi `totalItems == 0` và `page >= 1`): trả HTTP `200 OK` với `orders: []`, `page` giữ nguyên giá trị yêu cầu, `size`, `totalItems`, `totalPages`.
+
+### 6.2. Lọc theo loại vé (`GET /api/orders`)
+- Bổ sung query parameter `ticketType` (tuỳ chọn):
+  - Giá trị hợp lệ: `STANDARD` hoặc `VIP` (nếu không truyền hoặc truyền chuỗi rỗng `""` thì lấy tất cả loại vé).
+  - Giá trị khác `STANDARD` / `VIP` → `400 Bad Request`.
+- Kết hợp đồng thời với `status`, `page`, `size`:
+  - Lọc theo `status` (nếu có) và `ticketType` (nếu có) trước khi tính `totalItems`, `totalPages` và cắt trang.
+- Giao diện Frontend:
+  - Bổ sung `<select>` chọn loại vé gồm: `Tất cả loại vé` (`""`), `STANDARD`, `VIP`.
+  - Khi thay đổi `status`, `ticketType` hoặc `size`, đặt lại `page = 1` và gọi lại API.
+  - Cập nhật phân trang theo kết quả lọc mới.
+
+### 6.3. Huỷ đơn vé (`POST /api/orders/{id}/cancel`)
+- **Điều kiện thành công**:
+  - Tìm thấy đơn theo `id` (nếu không thấy → `404 Not Found`).
+  - Trạng thái đơn hiện tại phải là `PENDING` (nếu là `PAID` hoặc `CANCELLED` → `409 Conflict`).
+  - Khoảng cách ngày từ `TODAY` đến ngày diễn ra sự kiện: `ChronoUnit.DAYS.between(today, event.eventDate) >= 3`.
+    - Ví dụ với `TODAY = 2026-12-19`: sự kiện `2026-12-22` (còn 3 ngày) → được huỷ; sự kiện `2026-12-21` (còn 2 ngày), `2026-12-19` (0 ngày), hoặc sự kiện đã qua (`< 0` ngày) → `409 Conflict`.
+- **Hành vi cập nhật**:
+  - Không xoá bản ghi (`DELETE`) khỏi cơ sở dữ liệu.
+  - Cập nhật `status = CANCELLED`, lưu lại vào bảng `ticket_orders`.
+  - Trả về HTTP `200 OK` với `{ "order": <đơn sau cập nhật> }`.
+- **Giao diện Frontend**:
+  - Thêm cột thao tác với nút `Huỷ` cho từng đơn.
+  - Chỉ hiển thị nút `Huỷ` đối với đơn đủ điều kiện (`status === "PENDING"` và `eventDate - today >= 3` ngày).
+  - Khi bấm `Huỷ`, yêu cầu người dùng xác nhận trước khi gửi request.
+  - Hiển thị banner thông báo thành công (`Đã huỷ đơn #<id>`) hoặc thông báo lỗi từ Backend (VD: nếu tab khác đã xử lý đơn trước đó).
+  - Tải lại danh sách đơn sau khi huỷ để đồng bộ trạng thái và phân trang.
+
+---
+
+## 7. Các quy tắc tự quyết định khi đề bài chưa quy định
+
+1. **Thiết kế API huỷ đơn**: Dùng `POST /api/orders/{id}/cancel`, trả `200 OK` với payload `{ "order": ... }`. Lý do: nhất quán với các endpoint REST hiện có (`/api/orders`) và đã được `CorsConfig` cho phép (`POST`), đồng thời thể hiện rõ đây là chuyển trạng thái nghiệp vụ chứ không phải xoá tài nguyên (`DELETE`).
+2. **Tham số lọc `status` và `ticketType`**: Phân biệt chữ hoa đúng theo tên enum (`STANDARD`, `VIP`, `PENDING`, `PAID`, `CANCELLED`). Truyền chuỗi rỗng `""` tương đương không lọc (lấy tất cả); truyền giá trị sai (kể cả chữ thường như `vip` hay giá trị lạ) trả `400 Bad Request`.
+3. **Tham số `page` và `size` dạng chuỗi trong Controller**: Nhận `rawPage` và `rawSize` dưới dạng `String` (không truyền hoặc rỗng → dùng mặc định `1` và `10`), kiểm tra chặt bằng regex số nguyên `^-?\d+$` trước khi ép kiểu. Cách này tránh lỗi `MethodArgumentTypeMismatchException` của Spring với giá trị như `1.5`, `abc` và kiểm soát thông báo lỗi `400` thống nhất. Nếu `page` là số nguyên rất lớn vượt quá `Integer.MAX_VALUE`, vẫn coi là vượt quá `totalPages` và trả `orders: []` (HTTP `200`) hoặc giới hạn an toàn kiểu `long` ở response `page`.
+4. **Huỷ đơn của sự kiện có `rescheduled = true` trong Task 1**: Đề bài Task 1 chưa yêu cầu quy tắc hoàn tiền riêng cho sự kiện đổi giờ (thuộc phần thanh toán/hoàn tiền nâng cao sau này). Do đó trong Task 1, huỷ đơn `PENDING` của sự kiện có `rescheduled = true` (VD: đơn #4 của sự kiện #2 ngày `2026-12-26`) vẫn tuân theo đúng quy tắc chuẩn của Task 1 (`PENDING` và `eventDate - TODAY >= 3` → cho phép chuyển sang `CANCELLED`, `refundAmount` giữ `0`).
+5. **Khởi tạo `eventId` mặc định ở form Tạo đơn (Frontend)**: Thay vì phụ thuộc cứng vào `eventId = "1"` khi dữ liệu kiểm thử của giảng viên có thể dùng ID khác, nếu danh sách `events` trả về không chứa `form.eventId` hiện tại thì tự động chọn `events[0].id`.
+6. **Xác nhận và thông báo khi huỷ đơn trên Frontend**: Dùng hộp thoại xác nhận chuẩn (`window.confirm`) với nội dung ghi rõ mã đơn và tên khách/sự kiện trước khi gọi `POST /api/orders/{id}/cancel`.
+7. **Quy định kiểm tra tên khách hàng khi tạo đơn**: `customerName` sau khi `trim()` phải không rỗng và có độ dài `<= 100` ký tự (khớp cột `VARCHAR(100)` trong MySQL, tránh lỗi DB 500 khi nhập quá dài).
+
+---
+
+## 8. Bảng tổng hợp các trường hợp lỗi và mã HTTP
+
+| Trường hợp lỗi | Mã HTTP | Phản hồi mẫu |
+|---|---|---|
+| `page` không phải số nguyên hoặc `page < 1` | `400` | `{"error": "page must be a whole number >= 1"}` |
+| `size` không phải số nguyên hoặc ngoài `1..50` | `400` | `{"error": "size must be a whole number between 1 and 50"}` |
+| `status` khác `PENDING`, `PAID`, `CANCELLED` | `400` | `{"error": "Invalid status filter"}` |
+| `ticketType` khác `STANDARD`, `VIP` | `400` | `{"error": "ticketType must be STANDARD or VIP"}` |
+| `id` trên đường dẫn không phải số nguyên hợp lệ | `400` | `{"error": "Invalid parameter: id"}` |
+| Dữ liệu tạo đơn thiếu/sai (`customerName`, `eventId`, `ticketType`, `quantity`, JSON lỗi) | `400` | `{"error": "..."}` |
+| Không tìm thấy `Event` hoặc `TicketOrder` theo `id` | `404` | `{"error": "Order not found"}` / `{"error": "Event not found"}` |
+| Tạo đơn cho sự kiện đã qua (`eventDate < TODAY`) | `409` | `{"error": "The event is already over"}` |
+| Tạo đơn vượt sức chứa loại vé tương ứng | `409` | `{"error": "Not enough STANDARD seats left for this event"}` |
+| Huỷ đơn không ở trạng thái `PENDING` (`PAID` hoặc `CANCELLED`) | `409` | `{"error": "Only PENDING orders can be cancelled"}` |
+| Huỷ đơn khi `eventDate - TODAY < 3` ngày | `409` | `{"error": "Orders can only be cancelled at least 3 days before the event"}` |
