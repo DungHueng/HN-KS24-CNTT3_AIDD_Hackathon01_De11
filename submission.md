@@ -1,11 +1,11 @@
 # PHIẾU NỘP BÀI – HACKATHON 01
 
 - **Mã đề:** 11
-- **Họ và tên:**
-- **Lớp:**
-- **Link repository GitHub:**
-- **Hệ điều hành:** (Windows / macOS)
-- **Phiên bản Java, Node.js:**
+- **Họ và tên:** Hoàng Trung Dũng
+- **Lớp:** CNTT3
+- **Link repository GitHub:** https://github.com/DungHueng/HN-KS24-CNTT3_AIDD_Hackathon01
+- **Hệ điều hành:** (Windows / macOS) Windows
+- **Phiên bản Java, Node.js:** Java 17, Node.js 18.18.0
 
 ---
 
