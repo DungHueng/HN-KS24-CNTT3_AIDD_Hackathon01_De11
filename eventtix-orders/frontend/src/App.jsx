@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { createOrder, fetchEvents, fetchHealth, fetchOrders } from "./api/ordersApi";
+import { cancelOrder, createOrder, fetchEvents, fetchHealth, fetchOrders } from "./api/ordersApi";
 
 const INITIAL_FORM = {
-  eventId: "1",
+  eventId: "",
   customerName: "",
   ticketType: "STANDARD",
   quantity: "1",
@@ -14,7 +14,35 @@ const STATUS_LABELS = {
   CANCELLED: "Đã huỷ",
 };
 
+const TICKET_TYPE_LABELS = {
+  STANDARD: "STANDARD",
+  VIP: "VIP",
+};
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
 const money = (value) => `${Number(value || 0).toLocaleString("vi-VN")} VND`;
+
+function parseIsoDateUtc(dateText) {
+  if (!dateText || !/^\d{4}-\d{2}-\d{2}$/.test(dateText)) {
+    return null;
+  }
+  const [year, month, day] = dateText.split("-").map(Number);
+  return Date.UTC(year, month - 1, day);
+}
+
+function canCancelOrder(order, today) {
+  if (!order || order.status !== "PENDING") {
+    return false;
+  }
+  const todayUtc = parseIsoDateUtc(today);
+  const eventUtc = parseIsoDateUtc(order.event?.eventDate);
+  if (todayUtc === null || eventUtc === null) {
+    return false;
+  }
+  const daysBeforeEvent = (eventUtc - todayUtc) / MS_PER_DAY;
+  return daysBeforeEvent >= 3;
+}
 
 export default function App() {
   const [today, setToday] = useState("...");
@@ -22,7 +50,7 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [paging, setPaging] = useState({ page: 1, totalPages: 0, totalItems: 0 });
   const [form, setForm] = useState(INITIAL_FORM);
-  const [filters, setFilters] = useState({ status: "", page: 1, size: 10 });
+  const [filters, setFilters] = useState({ status: "", ticketType: "", page: 1, size: 10 });
   const [banner, setBanner] = useState(null);
 
   async function refreshList(nextFilters = filters) {
@@ -39,7 +67,17 @@ export default function App() {
   useEffect(() => {
     refreshList();
     fetchEvents()
-      .then((data) => setEvents(data.events))
+      .then((data) => {
+        setEvents(data.events);
+        if (data.events.length > 0) {
+          setForm((prev) => ({
+            ...prev,
+            eventId: prev.eventId && data.events.some((ev) => String(ev.id) === String(prev.eventId))
+              ? prev.eventId
+              : String(data.events[0].id),
+          }));
+        }
+      })
       .catch((err) => setBanner({ type: "err", text: err.message }));
   }, []);
 
@@ -48,7 +86,24 @@ export default function App() {
     try {
       const data = await createOrder({ ...form, eventId: Number(form.eventId), quantity: Number(form.quantity) });
       setBanner({ type: "ok", text: `Đã tạo đơn #${data.order.id}` });
-      setForm(INITIAL_FORM);
+      setForm({
+        ...INITIAL_FORM,
+        eventId: events.length > 0 ? String(events[0].id) : "",
+      });
+      await refreshList();
+    } catch (err) {
+      setBanner({ type: "err", text: err.message });
+    }
+  }
+
+  async function handleCancel(order) {
+    const confirmed = window.confirm(`Bạn có chắc chắn muốn huỷ đơn #${order.id} của khách "${order.customerName}"?`);
+    if (!confirmed) {
+      return;
+    }
+    try {
+      await cancelOrder(order.id);
+      setBanner({ type: "ok", text: `Đã huỷ đơn #${order.id}` });
       await refreshList();
     } catch (err) {
       setBanner({ type: "err", text: err.message });
@@ -97,9 +152,15 @@ export default function App() {
 
       <div className="card">
         <div className="filter-row">
-          <select value={filters.status} onChange={(e) => changeFilter("status", e.target.value)}>
+          <select aria-label="Lọc trạng thái" value={filters.status} onChange={(e) => changeFilter("status", e.target.value)}>
             <option value="">Tất cả trạng thái</option>
             {Object.entries(STATUS_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
+          </select>
+          <select aria-label="Lọc loại vé" value={filters.ticketType} onChange={(e) => changeFilter("ticketType", e.target.value)}>
+            <option value="">Tất cả loại vé</option>
+            {Object.entries(TICKET_TYPE_LABELS).map(([value, label]) => (
               <option key={value} value={value}>{label}</option>
             ))}
           </select>
@@ -109,28 +170,44 @@ export default function App() {
               <option value={5}>5</option>
               <option value={10}>10</option>
               <option value={20}>20</option>
+              <option value={50}>50</option>
             </select>
           </label>
         </div>
         <table>
           <thead>
             <tr>
-              <th>ID</th><th>Sự kiện</th><th>Ngày</th><th>Khách</th><th>Loại vé</th><th>Số vé</th><th>Tạm tính</th><th>Trạng thái</th>
+              <th>ID</th><th>Sự kiện</th><th>Ngày</th><th>Khách</th><th>Loại vé</th><th>Số vé</th><th>Tạm tính</th><th>Trạng thái</th><th>Thao tác</th>
             </tr>
           </thead>
           <tbody>
-            {orders.map((order) => (
-              <tr key={order.id}>
-                <td>{order.id}</td>
-                <td>{order.event?.name}</td>
-                <td>{order.event?.eventDate}</td>
-                <td>{order.customerName}</td>
-                <td>{order.ticketType}</td>
-                <td>{order.quantity}</td>
-                <td>{money(order.ticketAmount + order.addedFee)}</td>
-                <td>{STATUS_LABELS[order.status] || order.status}</td>
+            {orders.length === 0 ? (
+              <tr>
+                <td colSpan={9} className="empty">Không có đơn vé phù hợp.</td>
               </tr>
-            ))}
+            ) : (
+              orders.map((order) => (
+                <tr key={order.id}>
+                  <td>{order.id}</td>
+                  <td>{order.event?.name}</td>
+                  <td>{order.event?.eventDate}</td>
+                  <td>{order.customerName}</td>
+                  <td>{order.ticketType}</td>
+                  <td>{order.quantity}</td>
+                  <td>{money(order.ticketAmount + order.addedFee)}</td>
+                  <td>{STATUS_LABELS[order.status] || order.status}</td>
+                  <td>
+                    {canCancelOrder(order, today) ? (
+                      <button type="button" className="danger" onClick={() => handleCancel(order)}>
+                        Huỷ
+                      </button>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
         <div className="filter-row pager">

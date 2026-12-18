@@ -20,14 +20,20 @@ public class TicketOrderController {
   @GetMapping
   public Map<String, Object> listOrders(
       @RequestParam(required = false) String status,
-      @RequestParam(defaultValue = "1") int page,
-      @RequestParam(defaultValue = "10") int size) {
-    return orderService.listOrders(status, page, size);
+      @RequestParam(required = false) String ticketType,
+      @RequestParam(required = false) String page,
+      @RequestParam(required = false) String size) {
+    return orderService.listOrders(status, ticketType, page, size);
   }
 
   @PostMapping
   public ResponseEntity<Map<String, TicketOrder>> createOrder(@RequestBody CreateOrderRequest request) {
     TicketOrder created = orderService.createOrder(request);
     return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("order", created));
+  }
+
+  @PostMapping("/{id}/cancel")
+  public Map<String, TicketOrder> cancelOrder(@PathVariable Long id) {
+    return Map.of("order", orderService.cancelOrder(id));
   }
 }
