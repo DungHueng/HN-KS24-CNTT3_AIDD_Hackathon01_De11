@@ -24,7 +24,7 @@ Tài liệu quy định các kịch bản kiểm thử API, giao diện Frontend
 | TC-API-02 | Phân trang size mặc định | `GET /api/orders?page=3&size=10` | HTTP `200`; `totalItems=22`, `totalPages=3`; `orders` có 2 phần tử (`id=21`, `id=22`). |
 | TC-API-03 | Phân trang không trùng/sót | Gọi lần lượt `page=1..5` với `size=5` | Tổng hợp đủ 22 `id` duy nhất từ `1` đến `22`, tăng dần không trùng và không sót. |
 | TC-API-04 | Lọc theo `ticketType` | `GET /api/orders?ticketType=VIP&page=1&size=5` | HTTP `200`; mọi phần tử trong `orders` có `ticketType="VIP"`; `totalItems` và `totalPages` tính đúng trên tập đơn VIP (9 đơn → `totalPages=2`). |
-| TC-API-05 | Kết hợp `status` + `ticketType` | `GET /api/orders?status=PENDING&ticketType=STANDARD&page=1&size=5` | HTTP `200`; mọi phần tử có `status="PENDING"` và `ticketType="STANDARD"`; `totalItems=6`, `totalPages=2`. |
+| TC-API-05 | Kết hợp `status` + `ticketType` | `GET /api/orders?status=PENDING&ticketType=STANDARD&page=1&size=5` | HTTP `200`; mọi phần tử có `status="PENDING"` và `ticketType="STANDARD"`; `totalItems=7`, `totalPages=2`. |
 | TC-API-06 | Huỷ đơn hợp lệ (>= 3 ngày) | `POST /api/orders/1/cancel` (Event 1 ngày `2026-12-22`, `TODAY=2026-12-19`, chênh 3 ngày, `PENDING`) | HTTP `200`; `order.id=1`, `order.status="CANCELLED"`. |
 | TC-API-07 | Giải phóng chỗ sau khi huỷ | Sau TC-API-06 (Event 1 `STANDARD` từ 7/20 xuống 3/20), tạo đơn mới cho Event 1 `STANDARD` 4 vé và kiểm tra sức chứa tối đa | Tạo đơn thành công (`201 Created`) với các đơn lấp đầy sức chứa mà trước đó sẽ bị thiếu chỗ. |
 | TC-API-08 | Tạo đơn và xem sự kiện hiện có | `GET /api/events` và `POST /api/orders` hợp lệ cho Event 5 `VIP` (đang giữ 5/6) với `quantity=1` | `GET /api/events` trả 6 sự kiện; `POST /api/orders` trả `201 Created`, `ticketAmount=1200000`, `status="PENDING"`. |
@@ -74,7 +74,7 @@ Tài liệu quy định các kịch bản kiểm thử API, giao diện Frontend
 | TC-UI-01 | Tải trang lần đầu | Hiển thị `Ngày hệ thống: 2026-12-19`, bảng đơn trang `1/3 · 22 đơn`, nút `Trang trước` bị disable. |
 | TC-UI-02 | Chọn `Số đơn mỗi trang = 5` và bấm `Trang sau` tới trang 5 | Hiển thị `Trang 5/5 · 22 đơn`, bảng hiển thị 2 đơn #21 và #22, nút `Trang sau` bị disable. |
 | TC-UI-03 | Chọn lọc `Loại vé = VIP` | Danh sách tải lại chỉ gồm đơn VIP, quay về trang 1, phân trang hiển thị `Trang 1/1 · 9 đơn` (khi `size=10`). |
-| TC-UI-04 | Kết hợp `Trạng thái = Chờ thanh toán` + `Loại vé = STANDARD` + `size = 5` | Hiển thị `Trang 1/2 · 6 đơn`; sang trang 2 hiển thị 1 đơn cuối cùng của tập lọc. |
+| TC-UI-04 | Kết hợp `Trạng thái = Chờ thanh toán` + `Loại vé = STANDARD` + `size = 5` | Hiển thị `Trang 1/2 · 7 đơn`; sang trang 2 hiển thị 2 đơn cuối cùng (#19, #20) của tập lọc. |
 | TC-UI-05 | Kiểm tra hiển thị nút `Huỷ` | Đơn #1 (`PENDING`, `2026-12-22`) có nút `Huỷ`; đơn #3 (`PAID`), #12 (`CANCELLED`), #5 (`PENDING`, `2026-12-21`), #13 (`PENDING`, `2026-12-19`) **không** hiển thị nút `Huỷ`. |
 | TC-UI-06 | Xác nhận và huỷ đơn #1 | Bấm `Huỷ` ở đơn #1 → hiện hộp thoại xác nhận; bấm Hủy bỏ (Cancel) → không đổi trạng thái; bấm lại và Đồng ý (OK) → hiện banner xanh `Đã huỷ đơn #1`, trạng thái đơn #1 đổi thành `Đã huỷ`, nút `Huỷ` biến mất. |
 | TC-UI-07 | Tạo đơn mới từ form | Chọn sự kiện còn chỗ, nhập tên khách, chọn loại vé & số vé, bấm `Tạo đơn` → hiện banner xanh `Đã tạo đơn #<id>`, bảng tự cập nhật đơn mới. |
