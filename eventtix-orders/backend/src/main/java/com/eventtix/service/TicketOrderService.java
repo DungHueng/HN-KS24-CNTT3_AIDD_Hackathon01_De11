@@ -28,6 +28,7 @@ import java.util.Map;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -211,7 +212,7 @@ public class TicketOrderService {
         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Order not found"));
   }
 
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public TicketOrder createOrder(CreateOrderRequest request) {
     if (request == null || request.getCustomerName() == null || request.getCustomerName().isBlank()) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "customerName is required");
@@ -249,7 +250,7 @@ public class TicketOrderService {
     return orderRepository.save(order);
   }
 
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public TicketOrder cancelOrder(Long orderId) {
     TicketOrder order = lockOrderWithEvent(orderId);
     OrderStatus currentStatus = order.getStatus();
@@ -293,7 +294,7 @@ public class TicketOrderService {
     return savedOrder;
   }
 
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public Map<String, Object> addTickets(Long orderId, AddTicketsRequest request) {
     int addedTickets = parseAddedTickets(request != null ? request.getAddedTickets() : null);
     TicketOrder order = lockOrderWithEvent(orderId);
@@ -354,7 +355,7 @@ public class TicketOrderService {
     return result;
   }
 
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public Map<String, Object> payOrder(Long orderId, PayOrderRequest request) {
     String discountCode = extractRawDiscountCode(request);
     TicketOrder order = lockOrderWithEvent(orderId);

@@ -258,8 +258,8 @@ Sự kiện đổi giờ làm thay đổi điều kiện tham dự ban đầu. C
 
 | Trường hợp lỗi | Mã HTTP | Phản hồi mẫu |
 |---|---|---|
-| `page` không phải số nguyên hoặc `page < 1` | `400` | `{"error": "page must be a whole number >= 1"}` |
-| `size` không phải số nguyên hoặc ngoài `1..50` | `400` | `{"error": "size must be a whole number between 1 and 50"}` |
+| `page` không phải số nguyên hoặc `page < 1` | `400` | `{"error": "page must be at least 1"}` |
+| `size` không phải số nguyên hoặc ngoài `1..50` | `400` | `{"error": "size must be between 1 and 50"}` |
 | `status` khác `PENDING`, `PAID`, `CANCELLED` | `400` | `{"error": "Invalid status filter"}` |
 | `ticketType` khác `STANDARD`, `VIP` | `400` | `{"error": "ticketType must be STANDARD or VIP"}` |
 | `id` trên đường dẫn không phải số nguyên hợp lệ | `400` | `{"error": "Invalid parameter: id"}` |
@@ -267,7 +267,7 @@ Sự kiện đổi giờ làm thay đổi điều kiện tham dự ban đầu. C
 | Không tìm thấy `Event` hoặc `TicketOrder` theo `id` | `404` | `{"error": "Order not found"}` / `{"error": "Event not found"}` |
 | Tạo đơn cho sự kiện đã qua (`eventDate < TODAY`) | `409` | `{"error": "The event is already over"}` |
 | Tạo đơn vượt sức chứa loại vé tương ứng | `409` | `{"error": "Not enough STANDARD seats left for this event"}` |
-| Huỷ đơn không ở trạng thái `PENDING` (`PAID` hoặc `CANCELLED`) | `409` | `{"error": "Only PENDING orders can be cancelled"}` |
+| Huỷ đơn không ở trạng thái `PENDING` (hoặc đã `CANCELLED` / `PAID` không đổi giờ) | `409` | `{"error": "Order is already cancelled"}` / `{"error": "PAID orders can only be cancelled when the event is rescheduled"}` |
 | Huỷ đơn khi `eventDate - TODAY < 3` ngày | `409` | `{"error": "Orders can only be cancelled at least 3 days before the event"}` |
 | `addedTickets` thiếu, `<= 0`, `> 6`, số thập phân hoặc không phải số nguyên | `400` | `{"error": "addedTickets must be a whole number from 1 to 6"}` |
 | Thêm vé cho đơn không ở trạng thái `PENDING` (`PAID` / `CANCELLED`) | `409` | `{"error": "Only PENDING orders can add tickets"}` |
