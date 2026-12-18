@@ -27,7 +27,12 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
-@WebMvcTest(controllers = {TicketOrderController.class, EventController.class, HealthController.class})
+@WebMvcTest(controllers = {
+  TicketOrderController.class,
+  EventController.class,
+  HealthController.class,
+  ReportController.class
+})
 @Import(GlobalExceptionHandler.class)
 class TicketOrderControllerTest {
   @Autowired
@@ -137,5 +142,56 @@ class TicketOrderControllerTest {
             .contentType(MediaType.APPLICATION_FORM_URLENCODED))
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.error").value("Request body must use application/json"));
+  }
+
+  @Test
+  void payOrderAndSalesReportEndpointsReturnExpectedJson() throws Exception {
+    TicketOrder paid = new TicketOrder();
+    paid.setId(20L);
+    paid.setStatus(OrderStatus.PAID);
+    paid.setTicketAmount(400_000);
+    paid.setAddedFee(400_000);
+    paid.setDiscountCode("TIX10");
+    paid.setDiscount(80_000);
+    paid.setFinalAmount(720_000);
+    paid.setPaidDate(LocalDate.of(2026, 12, 19));
+
+    when(orderService.payOrder(eq(20L), any()))
+        .thenReturn(Map.of(
+            "order", paid,
+            "ticketAmount", 400_000,
+            "addedFee", 400_000,
+            "subtotal", 800_000,
+            "discountCode", "TIX10",
+            "discount", 80_000,
+            "finalAmount", 720_000,
+            "paidDate", LocalDate.of(2026, 12, 19)));
+
+    mockMvc.perform(post("/api/orders/20/pay")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"discountCode\":\"TIX10\"}"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.order.status").value("PAID"))
+        .andExpect(jsonPath("$.subtotal").value(800000))
+        .andExpect(jsonPath("$.discount").value(80000))
+        .andExpect(jsonPath("$.finalAmount").value(720000));
+
+    when(orderService.getSalesReport("2026-12-01", "2026-12-31"))
+        .thenReturn(Map.of(
+            "from", "2026-12-01",
+            "to", "2026-12-31",
+            "totalPaidOrders", 8L,
+            "discountedOrders", 4L,
+            "discountUsageRate", 50L,
+            "totalRevenue", 9_385_000L));
+
+    mockMvc.perform(get("/api/reports/sales")
+            .param("from", "2026-12-01")
+            .param("to", "2026-12-31"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.totalPaidOrders").value(8))
+        .andExpect(jsonPath("$.discountedOrders").value(4))
+        .andExpect(jsonPath("$.discountUsageRate").value(50))
+        .andExpect(jsonPath("$.totalRevenue").value(9385000));
   }
 }

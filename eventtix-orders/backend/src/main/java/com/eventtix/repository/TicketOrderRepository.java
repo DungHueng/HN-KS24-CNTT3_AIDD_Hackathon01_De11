@@ -1,9 +1,11 @@
 package com.eventtix.repository;
 
+import com.eventtix.dto.SalesReportAggregate;
 import com.eventtix.model.OrderStatus;
 import com.eventtix.model.TicketOrder;
 import com.eventtix.model.TicketType;
 import jakarta.persistence.LockModeType;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.domain.Page;
@@ -55,4 +57,18 @@ public interface TicketOrderRepository extends JpaRepository<TicketOrder, Long> 
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select o from TicketOrder o where o.id = :id")
   Optional<TicketOrder> findByIdForUpdate(@Param("id") Long id);
+
+  @Query("""
+      select count(o) as totalPaidOrders,
+             coalesce(sum(case when o.discount > 0 then 1L else 0L end), 0L) as discountedOrders,
+             coalesce(sum(o.finalAmount), 0L) as totalRevenue
+      from TicketOrder o
+      where o.status = com.eventtix.model.OrderStatus.PAID
+        and o.paidDate is not null
+        and o.paidDate >= :fromDate
+        and o.paidDate <= :toDate
+      """)
+  SalesReportAggregate aggregateSalesReport(
+      @Param("fromDate") LocalDate fromDate,
+      @Param("toDate") LocalDate toDate);
 }

@@ -54,3 +54,19 @@ export async function addTicketsToOrder(orderId, addedTickets) {
 export async function fetchTicketAdditionHistory(orderId) {
   return parseResponse(await fetch(`/api/orders/${orderId}/ticket-addition-history`));
 }
+
+export async function payOrder(orderId, discountCode) {
+  const body = discountCode && discountCode.trim() !== "" ? { discountCode } : {};
+  return parseResponse(
+    await fetch(`/api/orders/${orderId}/pay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  );
+}
+
+export async function fetchSalesReport(from, to) {
+  const params = new URLSearchParams({ from, to });
+  return parseResponse(await fetch(`/api/reports/sales?${params.toString()}`));
+}

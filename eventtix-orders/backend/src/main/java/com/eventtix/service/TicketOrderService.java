@@ -3,17 +3,24 @@ package com.eventtix.service;
 import com.eventtix.config.SystemDateProvider;
 import com.eventtix.dto.AddTicketsRequest;
 import com.eventtix.dto.CreateOrderRequest;
+import com.eventtix.dto.PayOrderRequest;
+import com.eventtix.dto.SalesReportAggregate;
 import com.eventtix.exception.ApiException;
 import com.eventtix.model.Event;
+import com.eventtix.model.OrderRefundHistory;
 import com.eventtix.model.OrderStatus;
 import com.eventtix.model.OrderTicketAdditionHistory;
 import com.eventtix.model.TicketOrder;
 import com.eventtix.model.TicketType;
 import com.eventtix.repository.EventRepository;
+import com.eventtix.repository.OrderRefundHistoryRepository;
 import com.eventtix.repository.OrderTicketAdditionHistoryRepository;
 import com.eventtix.repository.TicketOrderRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,26 +37,36 @@ public class TicketOrderService {
   public static final int MAX_ADD_COUNT = 2;
   public static final int FULL_PRICE_ADDED_TICKETS = 2;
   public static final int DISCOUNTED_TICKET_RATE_PERCENT = 85;
+  public static final String VALID_DISCOUNT_CODE = "TIX10";
+  public static final int MIN_QUANTITY_FOR_DISCOUNT = 2;
+  public static final int TIX10_DISCOUNT_PERCENT = 10;
+  public static final int MAX_TIX10_DISCOUNT = 150_000;
+  public static final String REFUND_REASON_RESCHEDULED = "EVENT_RESCHEDULED";
   public static final int MAX_CUSTOMER_NAME_LENGTH = 100;
   public static final int DEFAULT_PAGE = 1;
   public static final int DEFAULT_PAGE_SIZE = 10;
   public static final int MAX_PAGE_SIZE = 50;
   public static final int MIN_DAYS_BEFORE_CANCEL = 3;
+  private static final DateTimeFormatter STRICT_ISO_DATE =
+      DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT);
   private static final List<OrderStatus> HOLDING_STATUSES = List.of(OrderStatus.PENDING, OrderStatus.PAID);
 
   private final TicketOrderRepository orderRepository;
   private final EventRepository eventRepository;
   private final OrderTicketAdditionHistoryRepository additionHistoryRepository;
+  private final OrderRefundHistoryRepository refundHistoryRepository;
   private final SystemDateProvider systemDateProvider;
 
   public TicketOrderService(
       TicketOrderRepository orderRepository,
       EventRepository eventRepository,
       OrderTicketAdditionHistoryRepository additionHistoryRepository,
+      OrderRefundHistoryRepository refundHistoryRepository,
       SystemDateProvider systemDateProvider) {
     this.orderRepository = orderRepository;
     this.eventRepository = eventRepository;
     this.additionHistoryRepository = additionHistoryRepository;
+    this.refundHistoryRepository = refundHistoryRepository;
     this.systemDateProvider = systemDateProvider;
   }
 
@@ -110,12 +127,40 @@ public class TicketOrderService {
     return value;
   }
 
+  private String extractRawDiscountCode(PayOrderRequest request) {
+    if (request == null || request.getDiscountCode() == null || request.getDiscountCode().isNull()) {
+      return null;
+    }
+    JsonNode node = request.getDiscountCode();
+    if (!node.isTextual()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "discountCode must be a string");
+    }
+    String raw = node.asText();
+    return raw.trim().isEmpty() ? null : raw;
+  }
+
+  private LocalDate parseRequiredReportDate(String rawDate, String fieldName) {
+    if (rawDate == null || rawDate.trim().isEmpty()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, fieldName + " date is required (YYYY-MM-DD)");
+    }
+    try {
+      return LocalDate.parse(rawDate.trim(), STRICT_ISO_DATE);
+    } catch (DateTimeParseException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, fieldName + " must be a valid date in YYYY-MM-DD format");
+    }
+  }
+
   int calculateAdditionFee(int ticketPrice, int addedTickets) {
     int fullPriceTickets = Math.min(addedTickets, FULL_PRICE_ADDED_TICKETS);
     int discountedTickets = Math.max(addedTickets - FULL_PRICE_ADDED_TICKETS, 0);
     int discountedUnitPrice = (int) (((long) ticketPrice * DISCOUNTED_TICKET_RATE_PERCENT) / 100L);
     long totalFee = (long) fullPriceTickets * ticketPrice + (long) discountedTickets * discountedUnitPrice;
     return Math.toIntExact(totalFee);
+  }
+
+  int calculateTix10Discount(int subtotal) {
+    long percentDiscount = ((long) subtotal * TIX10_DISCOUNT_PERCENT) / 100L;
+    return (int) Math.min(percentDiscount, MAX_TIX10_DISCOUNT);
   }
 
   public List<Event> listEvents() {
@@ -207,17 +252,45 @@ public class TicketOrderService {
   @Transactional
   public TicketOrder cancelOrder(Long orderId) {
     TicketOrder order = lockOrderWithEvent(orderId);
+    OrderStatus currentStatus = order.getStatus();
 
-    if (order.getStatus() != OrderStatus.PENDING) {
-      throw new ApiException(HttpStatus.CONFLICT, "Only PENDING orders can be cancelled");
+    if (currentStatus == OrderStatus.CANCELLED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Order is already cancelled");
     }
-    long daysBeforeEvent = ChronoUnit.DAYS.between(getToday(), order.getEvent().getEventDate());
+
+    LocalDate today = getToday();
+    long daysBeforeEvent = ChronoUnit.DAYS.between(today, order.getEvent().getEventDate());
+
+    if (currentStatus == OrderStatus.PENDING) {
+      if (daysBeforeEvent < MIN_DAYS_BEFORE_CANCEL) {
+        throw new ApiException(HttpStatus.CONFLICT, "Orders can only be cancelled at least 3 days before the event");
+      }
+      order.setStatus(OrderStatus.CANCELLED);
+      return orderRepository.save(order);
+    }
+
+    // PAID orders can only be cancelled with full refund when the event has been rescheduled.
+    if (!order.getEvent().isRescheduled()) {
+      throw new ApiException(HttpStatus.CONFLICT, "PAID orders can only be cancelled when the event is rescheduled");
+    }
     if (daysBeforeEvent < MIN_DAYS_BEFORE_CANCEL) {
       throw new ApiException(HttpStatus.CONFLICT, "Orders can only be cancelled at least 3 days before the event");
     }
 
+    int refundAmount = order.getFinalAmount();
     order.setStatus(OrderStatus.CANCELLED);
-    return orderRepository.save(order);
+    order.setRefundAmount(refundAmount);
+    order.setRefundedDate(today);
+    TicketOrder savedOrder = orderRepository.save(order);
+
+    OrderRefundHistory refundHistory = new OrderRefundHistory();
+    refundHistory.setOrder(savedOrder);
+    refundHistory.setRefundAmount(refundAmount);
+    refundHistory.setRefundedDate(today);
+    refundHistory.setReason(REFUND_REASON_RESCHEDULED);
+    refundHistoryRepository.save(refundHistory);
+
+    return savedOrder;
   }
 
   @Transactional
@@ -278,6 +351,78 @@ public class TicketOrderService {
     Map<String, Object> result = new LinkedHashMap<>();
     result.put("orderId", orderId);
     result.put("history", history);
+    return result;
+  }
+
+  @Transactional
+  public Map<String, Object> payOrder(Long orderId, PayOrderRequest request) {
+    String discountCode = extractRawDiscountCode(request);
+    TicketOrder order = lockOrderWithEvent(orderId);
+
+    if (order.getStatus() != OrderStatus.PENDING) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only PENDING orders can be paid");
+    }
+
+    LocalDate today = getToday();
+    if (order.getEvent().getEventDate().isBefore(today)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Cannot pay for a past event");
+    }
+
+    int subtotal = Math.addExact(order.getTicketAmount(), order.getAddedFee());
+    int discount = 0;
+    if (discountCode != null) {
+      if (!VALID_DISCOUNT_CODE.equals(discountCode)) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid discount code");
+      }
+      if (order.getQuantity() < MIN_QUANTITY_FOR_DISCOUNT) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "TIX10 requires at least 2 tickets");
+      }
+      discount = calculateTix10Discount(subtotal);
+    }
+
+    int finalAmount = Math.max(subtotal - discount, 0);
+    order.setDiscountCode(discountCode);
+    order.setDiscount(discount);
+    order.setFinalAmount(finalAmount);
+    order.setStatus(OrderStatus.PAID);
+    order.setPaidDate(today);
+    TicketOrder savedOrder = orderRepository.save(order);
+
+    Map<String, Object> result = new LinkedHashMap<>();
+    result.put("order", savedOrder);
+    result.put("ticketAmount", savedOrder.getTicketAmount());
+    result.put("addedFee", savedOrder.getAddedFee());
+    result.put("subtotal", subtotal);
+    result.put("discountCode", savedOrder.getDiscountCode());
+    result.put("discount", savedOrder.getDiscount());
+    result.put("finalAmount", savedOrder.getFinalAmount());
+    result.put("paidDate", savedOrder.getPaidDate());
+    return result;
+  }
+
+  @Transactional(readOnly = true)
+  public Map<String, Object> getSalesReport(String rawFrom, String rawTo) {
+    LocalDate fromDate = parseRequiredReportDate(rawFrom, "from");
+    LocalDate toDate = parseRequiredReportDate(rawTo, "to");
+    if (fromDate.isAfter(toDate)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "from date must not be after to date");
+    }
+
+    SalesReportAggregate agg = orderRepository.aggregateSalesReport(fromDate, toDate);
+    long totalPaidOrders = agg != null ? agg.getTotalPaidOrders() : 0L;
+    long discountedOrders = agg != null ? agg.getDiscountedOrders() : 0L;
+    long totalRevenue = agg != null ? agg.getTotalRevenue() : 0L;
+    long discountUsageRate = totalPaidOrders == 0L
+        ? 0L
+        : Math.round((discountedOrders * 100.0) / totalPaidOrders);
+
+    Map<String, Object> result = new LinkedHashMap<>();
+    result.put("from", fromDate.toString());
+    result.put("to", toDate.toString());
+    result.put("totalPaidOrders", totalPaidOrders);
+    result.put("discountedOrders", discountedOrders);
+    result.put("discountUsageRate", discountUsageRate);
+    result.put("totalRevenue", totalRevenue);
     return result;
   }
 }

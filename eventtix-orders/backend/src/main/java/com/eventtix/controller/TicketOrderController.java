@@ -2,6 +2,7 @@ package com.eventtix.controller;
 
 import com.eventtix.dto.AddTicketsRequest;
 import com.eventtix.dto.CreateOrderRequest;
+import com.eventtix.dto.PayOrderRequest;
 import com.eventtix.model.TicketOrder;
 import com.eventtix.service.TicketOrderService;
 import java.util.Map;
@@ -48,5 +49,12 @@ public class TicketOrderController {
   @GetMapping("/{orderId}/ticket-addition-history")
   public Map<String, Object> getTicketAdditionHistory(@PathVariable Long orderId) {
     return orderService.getTicketAdditionHistory(orderId);
+  }
+
+  @PostMapping("/{orderId}/pay")
+  public Map<String, Object> payOrder(
+      @PathVariable Long orderId,
+      @RequestBody(required = false) PayOrderRequest request) {
+    return orderService.payOrder(orderId, request);
   }
 }

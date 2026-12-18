@@ -52,6 +52,9 @@ public class TicketOrder {
   @Column(name = "refund_amount", nullable = false)
   private int refundAmount = 0;
 
+  @Column(name = "refunded_date")
+  private LocalDate refundedDate;
+
   public Long getId() { return id; }
   public void setId(Long id) { this.id = id; }
 
@@ -93,4 +96,7 @@ public class TicketOrder {
 
   public int getRefundAmount() { return refundAmount; }
   public void setRefundAmount(int refundAmount) { this.refundAmount = refundAmount; }
+
+  public LocalDate getRefundedDate() { return refundedDate; }
+  public void setRefundedDate(LocalDate refundedDate) { this.refundedDate = refundedDate; }
 }

@@ -1,6 +1,6 @@
 # Đặc tả nghiệp vụ (Business Specification) – EventTix Orders
 
-Tài liệu đặc tả nghiệp vụ nền tảng của hệ thống `eventtix-orders`, phạm vi chi tiết của **Task 4.1** (Sửa lỗi phân trang, lọc loại vé, huỷ đơn vé) và **Task 4.2** (Thêm vé vào đơn `PENDING` có tính phí và lưu lịch sử MySQL).
+Tài liệu đặc tả nghiệp vụ nền tảng của hệ thống `eventtix-orders`, phạm vi chi tiết của **Task 4.1** (Sửa lỗi phân trang, lọc loại vé, huỷ đơn vé), **Task 4.2** (Thêm vé vào đơn `PENDING` có tính phí và lưu lịch sử MySQL) và **Task 4.3** (Thanh toán có mã giảm giá `TIX10`, huỷ/hoàn tiền đơn `PAID` sự kiện đổi giờ và báo cáo bán vé).
 
 ---
 
@@ -46,9 +46,9 @@ Hệ thống có 3 trạng thái đơn vé:
 
 | Trạng thái | Ý nghĩa | Giữ sức chứa | Chuyển trạng thái / Thao tác hợp lệ |
 |---|---|---|---|
-| `PENDING` | Chờ thanh toán (mặc định khi tạo đơn) | Có | → `CANCELLED` (huỷ đơn); được phép thêm vé nếu đủ điều kiện |
-| `PAID` | Đã thanh toán | Có | Không được huỷ và không được thêm vé (`409`) |
-| `CANCELLED` | Đã huỷ | Không | Trạng thái kết thúc; không được huỷ lại và không được thêm vé (`409`) |
+| `PENDING` | Chờ thanh toán (mặc định khi tạo đơn) | Có | → `CANCELLED` (huỷ đơn nếu `>= 3` ngày); thêm vé (`eventDate > TODAY`, tối đa 2 lần); → `PAID` (thanh toán nếu `eventDate >= TODAY`) |
+| `PAID` | Đã thanh toán | Có | Không được thêm vé (`409`), không được thanh toán lại (`409`); → `CANCELLED` (chỉ khi `rescheduled = 1` và `eventDate - TODAY >= 3`, hoàn `100% finalAmount`) |
+| `CANCELLED` | Đã huỷ | Không | Trạng thái kết thúc; không được huỷ lại, thêm vé hoặc thanh toán (`409`) |
 
 ---
 
@@ -156,7 +156,85 @@ Hệ thống có 3 trạng thái đơn vé:
 
 ---
 
-## 8. Các quy tắc tự quyết định khi đề bài chưa quy định
+## 8. Đặc tả chi tiết Task 4.3 – Thanh toán, Hoàn tiền sự kiện đổi giờ và Báo cáo bán vé
+
+### 8.1. Thanh toán đơn vé (`POST /api/orders/{orderId}/pay`)
+- **Điều kiện thực hiện** (trong `@Transactional` và khoá `Event -> TicketOrder` bằng `PESSIMISTIC_WRITE` để chống thanh toán trùng đồng thời):
+  - Tìm thấy đơn (`404` nếu không tồn tại).
+  - Trạng thái hiện tại phải là `PENDING` (`409 Conflict` nếu `PAID` hoặc `CANCELLED`).
+  - Ngày sự kiện phải thoả `eventDate >= TODAY` (`409 Conflict` nếu `eventDate < TODAY`; **được phép** thanh toán khi `eventDate == TODAY`).
+- **Tính tiền và mã giảm giá**:
+  - Tạm tính: `subtotal = ticketAmount + addedFee` (không tính theo `quantity * price`).
+  - Nếu không gửi `discountCode`, hoặc `discountCode` là `null`/rỗng/chỉ gồm khoảng trắng → coi như không nhập mã (`discountCode = null`, `discount = 0`).
+  - Nếu có mã: phân biệt chữ hoa/thường tuyệt đối (không tự chuyển hoa, không chấp nhận `tix10` hay `Tix10`).
+  - Mã hợp lệ duy nhất là `"TIX10"` và phải kèm điều kiện `quantity >= 2` (số vé hiện tại sau các lần thêm):
+    - Mã khác `"TIX10"` → `400 Bad Request`.
+    - Mã `"TIX10"` nhưng `quantity < 2` → `400 Bad Request`.
+    - Khi hợp lệ: `discount = Math.min((int) (((long) subtotal * 10L) / 100L), 150_000)`.
+  - `finalAmount = subtotal - discount` (số nguyên VND, không âm).
+- **Cập nhật khi thanh toán thành công**:
+  - `discountCode` (`"TIX10"` hoặc `null`), `discount`, `finalAmount`, `status = PAID`, `paidDate = TODAY`.
+  - Giữ nguyên `ticketAmount`, `addedFee`, `quantity`, `addCount`.
+  - Phản hồi `200 OK`: `{ "order": <TicketOrder>, "ticketAmount": ..., "addedFee": ..., "subtotal": ..., "discountCode": ..., "discount": ..., "finalAmount": ..., "paidDate": ... }`.
+
+### 8.2. Quy tắc tự quyết định: Huỷ đơn `PAID` khi sự kiện đổi giờ (`POST /api/orders/{id}/cancel`)
+
+**Câu hỏi nghiệp vụ:**
+Khách đã thanh toán vé của sự kiện bị ban tổ chức đổi giờ có được trả vé hay không? Nếu được, hoàn bao nhiêu và có áp dụng điều kiện thời gian không?
+
+**Quyết định:**
+Cho phép huỷ đơn `PAID` nếu `rescheduled = 1`, hoàn `100% finalAmount` và chỉ chấp nhận khi còn ít nhất `3` ngày trước ngày sự kiện (`eventDate - TODAY >= 3`).
+
+**Lý do:**
+Sự kiện đổi giờ làm thay đổi điều kiện tham dự ban đầu. Cho phép khách trả vé và nhận lại toàn bộ số tiền thực tế đã thanh toán (`finalAmount`) giúp bảo vệ quyền lợi khách hàng (không hoàn theo `ticketAmount + addedFee` nếu đơn đã dùng mã giảm giá, không tính lại mã giảm giá). Giới hạn tối thiểu `3` ngày giúp có thời gian xử lý nghiệp vụ trước khi sự kiện diễn ra.
+
+**Cập nhật dữ liệu & API huỷ đơn mở rộng (`POST /api/orders/{id}/cancel`)**:
+- Không tạo API huỷ trùng lặp; mở rộng `POST /api/orders/{id}/cancel` trong `@Transactional` + khoá `Event -> TicketOrder`:
+  - `PENDING`: giữ nguyên quy tắc Task 4.1 (`eventDate - TODAY >= 3` → `status = CANCELLED`, `refundAmount = 0`, `refundedDate = null`).
+  - `PAID`:
+    - Nếu `event.rescheduled == false` (`0`) → `409 Conflict`.
+    - Nếu `eventDate - TODAY < 3` → `409 Conflict`.
+    - Nếu hợp lệ → `status = CANCELLED`, `refundAmount = finalAmount`, `refundedDate = TODAY`, lưu thêm 1 bản ghi truy vết vào bảng `order_refund_history` trong cùng transaction.
+  - `CANCELLED` → `409 Conflict`.
+- Đơn `CANCELLED` lập tức giải phóng sức chứa theo quy tắc giữ chỗ hiện có (`PENDING`, `PAID`).
+- Phản hồi `200 OK` gồm `{ "order": <TicketOrder đã cập nhật> }` (có đủ `status = CANCELLED`, `refundAmount`, `refundedDate`).
+
+**Ca kiểm thử bắt buộc cho quyết định này:**
+1. Một đơn `PAID` thuộc sự kiện `rescheduled = 1`, còn ít nhất `3` ngày trước ngày diễn ra (VD: đơn `#3`, sự kiện `#2` ngày `2026-12-26`, `TODAY = 2026-12-19`):
+   - Gọi `POST /api/orders/3/cancel`.
+   - Kết quả mong đợi: HTTP `200`, `status = CANCELLED`, `refundAmount = finalAmount` (`800000`), `refundedDate = 2026-12-19`, ghi nhận 1 dòng vào `order_refund_history` và giải phóng sức chứa.
+2. `PAID` + `rescheduled = 0` → `409`.
+3. `PAID` + `rescheduled = 1` nhưng còn dưới `3` ngày → `409`.
+4. `PAID` + `rescheduled = 1` và còn đúng `3` ngày → thành công (`200`), `refundAmount = finalAmount`, `refundedDate = TODAY`.
+5. `CANCELLED` → `409`.
+
+### 8.3. Bổ sung Database cho Task 4.3
+- Bảng `ticket_orders`: đã có `discount_code`, `discount`, `final_amount`, `paid_date`, `refund_amount`; bổ sung cột `refunded_date` (`DATE NULL`) thông qua `TicketOrder.refundedDate` (`ddl-auto=update`).
+- Bảng mới `order_refund_history` (lưu lịch sử hoàn tiền khi huỷ đơn `PAID` sự kiện đổi giờ, tự tạo qua Hibernate `ddl-auto=update`):
+  - `id` (`BIGINT AUTO_INCREMENT PRIMARY KEY`)
+  - `order_id` (`BIGINT NOT NULL`, FK `fk_refund_history_order` → `ticket_orders(id)`, index `idx_refund_history_order_id`)
+  - `refund_amount` (`INT NOT NULL`)
+  - `refunded_date` (`DATE NOT NULL`)
+  - `reason` (`VARCHAR(100) NOT NULL`, mặc định `"EVENT_RESCHEDULED"`)
+
+### 8.4. Báo cáo bán vé theo ngày thanh toán (`GET /api/reports/sales?from=YYYY-MM-DD&to=YYYY-MM-DD`)
+- **Kiểm tra tham số**:
+  - Thiếu/rỗng `from` hoặc `to` → `400 Bad Request`.
+  - Sai định dạng `YYYY-MM-DD` hoặc ngày không tồn tại (VD: `2026-02-30`) → `400 Bad Request`.
+  - `from > to` → `400 Bad Request`.
+- **Phạm vi tổng hợp dữ liệu (truy vấn aggregate tại MySQL)**:
+  - Chỉ tính các đơn có `status = PAID` và `paid_date IS NOT NULL` và `from <= paid_date <= to`.
+  - Không tính `PENDING`, không tính `CANCELLED` (kể cả đơn `PAID` đã bị huỷ/hoàn tiền).
+- **Các chỉ số trả về (`200 OK`)**:
+  - `from`, `to`
+  - `totalPaidOrders`: tổng số đơn `PAID` trong khoảng ngày.
+  - `discountedOrders`: số đơn trong tập trên có `discount > 0`.
+  - `discountUsageRate`: nếu `totalPaidOrders == 0` thì `0`, ngược lại `Math.round((discountedOrders * 100.0) / totalPaidOrders)` (làm tròn số nguyên gần nhất, VD `2/3` → `67`, `1/2` → `50`).
+  - `totalRevenue`: tổng `finalAmount` của các đơn thoả điều kiện (`0` nếu không có đơn).
+
+---
+
+## 9. Các quy tắc tự quyết định bổ sung khi đề bài chưa quy định
 
 1. **Thiết kế API huỷ đơn**: Dùng `POST /api/orders/{id}/cancel`, trả `200 OK` với payload `{ "order": ... }`. Lý do: nhất quán với các endpoint REST hiện có (`/api/orders`) và đã được `CorsConfig` cho phép (`POST`), đồng thời thể hiện rõ đây là chuyển trạng thái nghiệp vụ chứ không phải xoá tài nguyên (`DELETE`).
 2. **Tham số lọc `status` và `ticketType`**: Phân biệt chữ hoa đúng theo tên enum (`STANDARD`, `VIP`, `PENDING`, `PAID`, `CANCELLED`). Truyền chuỗi rỗng `""` tương đương không lọc (lấy tất cả); truyền giá trị sai (kể cả chữ thường như `vip` hay giá trị lạ) trả `400 Bad Request`.
@@ -171,9 +249,12 @@ Hệ thống có 3 trạng thái đơn vé:
 10. **Cơ chế tạo bảng lịch sử sau `init.sql`**: Tận dụng JPA Entity `OrderTicketAdditionHistory` kết hợp `spring.jpa.hibernate.ddl-auto=update` có sẵn trong `application.properties` để bảng `order_ticket_addition_history` tự động được tạo lại sau mỗi lần chạy `database/init.sql` mà không làm thay đổi dữ liệu/cấu trúc trong `init.sql`.
 11. **Đơn mẫu #9 và #20 trong `init.sql`**: Trong `init.sql`, đơn #9 (`add_count=2`, `added_fee=600000`) và #20 (`add_count=1`, `added_fee=400000`) được nạp sẵn không kèm dòng lịch sử; vì vậy `GET /api/orders/{id}/ticket-addition-history` ban đầu trả `[]`, đơn #9 vẫn bị chặn thêm lần 3 (`409`), và đơn #20 được thêm tiếp 1 lần (`addCount` thành `2`) và ghi nhận lịch sử từ lần thêm mới đó.
 
+12. **Xử lý kiểu dữ liệu `discountCode` trong JSON thanh toán**: Nếu `discountCode` là `null`, không gửi hoặc chỉ chứa khoảng trắng → coi là không nhập mã (`discountCode = null`, `discount = 0`); nếu gửi kiểu không phải chuỗi (VD: số/object/mảng) → trả `400 Bad Request`. Lưu `NULL` vào cột `discount_code` khi không dùng mã để đồng bộ với dữ liệu mẫu `init.sql`.
+13. **Lưu vết hoàn tiền `order_refund_history`**: Chỉ ghi bản ghi vào `order_refund_history` khi huỷ đơn `PAID` của sự kiện đổi giờ (`rescheduled = 1`), nhằm tách bạch lịch sử hoàn tiền với huỷ đơn `PENDING` chưa thu tiền.
+
 ---
 
-## 9. Bảng tổng hợp các trường hợp lỗi và mã HTTP
+## 10. Bảng tổng hợp các trường hợp lỗi và mã HTTP
 
 | Trường hợp lỗi | Mã HTTP | Phản hồi mẫu |
 |---|---|---|
@@ -193,3 +274,8 @@ Hệ thống có 3 trạng thái đơn vé:
 | Thêm vé khi `eventDate <= TODAY` | `409` | `{"error": "Cannot add tickets on or after the event date"}` |
 | Thêm vé khi `addCount >= 2` | `409` | `{"error": "Tickets can be added at most 2 times per order"}` |
 | Thêm vé vượt sức chứa còn lại của sự kiện & loại vé | `409` | `{"error": "Not enough VIP seats left for this event"}` |
+| Thanh toán đơn không ở trạng thái `PENDING` (`PAID`/`CANCELLED`) | `409` | `{"error": "Only PENDING orders can be paid"}` |
+| Thanh toán cho sự kiện đã qua (`eventDate < TODAY`) | `409` | `{"error": "Cannot pay for a past event"}` |
+| Mã giảm giá khác `"TIX10"` (kể cả `"tix10"`) hoặc dùng `"TIX10"` khi `quantity < 2` | `400` | `{"error": "Invalid discount code"}` / `{"error": "TIX10 requires at least 2 tickets"}` |
+| Huỷ đơn `PAID` của sự kiện không đổi giờ (`rescheduled = 0`) | `409` | `{"error": "PAID orders can only be cancelled when the event is rescheduled"}` |
+| Báo cáo thiếu `from`/`to`, sai `YYYY-MM-DD`, ngày không tồn tại hoặc `from > to` | `400` | `{"error": "..."}` |

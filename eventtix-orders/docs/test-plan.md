@@ -179,3 +179,70 @@ Sau khi thực hiện các ca tạo đơn và huỷ đơn, truy vấn trực ti�
 | TC-42-43 | Lỗi khi lưu `order_ticket_addition_history` (test rollback) | `ticket_orders` rollback hoàn toàn: `quantity`, `add_count`, `added_fee` không bị cập nhật dở dang. |
 | TC-42-44 | Hai request thêm vé song song tranh chỗ cuối | Event 5 `VIP` (giữ `5/6`), gửi 2 request song song thêm `1` vé (hoặc 1 tạo đơn + 1 thêm vé) → đúng `1` thành công `200/201`, `1` thất bại `409`, tổng giữ `<= 6`. |
 | TC-42-45 | Đối chiếu toàn vẹn MySQL | `SUM(added_tickets)` & `SUM(fee)` trong lịch sử (với các đơn khởi tạo `add_count=0`) khớp với chênh lệch `quantity`, `add_count`, `added_fee` trên `ticket_orders`. |
+
+---
+
+## 7. Kế hoạch kiểm thử Task 4.3 – Thanh toán, Hoàn tiền & Báo cáo bán vé (56 Test Cases: Nhóm A–E)
+
+### Nhóm A – Thanh toán (`POST /api/orders/{orderId}/pay`)
+| Mã TC | Kịch bản | Đầu vào / Điều kiện | Kết quả mong đợi |
+|---|---|---|---|
+| TC-43-01 | `PENDING`, không có mã | Đơn `#2` (`PENDING`, Event 1 `2026-12-22`), `{}` | HTTP `200`, `status=PAID`, `discount=0`, `finalAmount=1400000`, `paidDate=2026-12-19`. |
+| TC-43-02 | `PENDING`, mã `TIX10`, `quantity >= 2` | Đơn `#20` (`ticketAmount=400000`, `addedFee=400000`, `subtotal=800000`, `qty=4`), `{"discountCode":"TIX10"}` | HTTP `200`, `discount=80000`, `finalAmount=720000`, `discountCode="TIX10"`, `paidDate=2026-12-19`. |
+| TC-43-03 | `PENDING`, `TIX10`, `quantity = 1` | Đơn tạo mới `qty=1` (hoặc `#13` Event 3 `2026-12-19` `qty=1`), `{"discountCode":"TIX10"}` | HTTP `400`. |
+| TC-43-04 | `PENDING`, mã khác `TIX10` | `{"discountCode":"VIP20"}` | HTTP `400`. |
+| TC-43-05 | `PENDING`, mã `tix10` / `Tix10` (sai hoa thường) | `{"discountCode":"tix10"}` và `{"discountCode":"Tix10"}` | HTTP `400`. |
+| TC-43-06 | Đơn `PAID` thanh toán lần hai | `POST /api/orders/3/pay` `{}` | HTTP `409`. |
+| TC-43-07 | Đơn `CANCELLED` thanh toán | `POST /api/orders/12/pay` `{}` | HTTP `409`. |
+| TC-43-08 | Đơn không tồn tại | `POST /api/orders/999/pay` `{}` | HTTP `404`. |
+| TC-43-09 | `eventDate < TODAY` | `POST /api/orders/11/pay` (Event 6 `2026-12-17`) `{}` | HTTP `409`. |
+| TC-43-10 | `eventDate = TODAY` | `POST /api/orders/13/pay` (Event 3 `2026-12-19`) `{}` | HTTP `200`, `status=PAID`, `paidDate=2026-12-19`. |
+| TC-43-11 | `discountCode` rỗng / khoảng trắng | `{"discountCode":""}` và `{"discountCode":"   "}` | HTTP `200`, `discount=0`, `discountCode=null`. |
+| TC-43-12 | Không gửi `discountCode` / body rỗng | `{}` hoặc không gửi field | HTTP `200`, `discount=0`, `discountCode=null`. |
+| TC-43-13 | Trần giảm giá tối đa `150.000` | Đơn `#7` (`subtotal=3000000`, `qty=6`), `{"discountCode":"TIX10"}` | HTTP `200`, `discount=150000`, `finalAmount=2850000`. |
+| TC-43-14 | Kiểm tra `finalAmount` sau thêm vé | Đơn có `ticketAmount + addedFee` bất kỳ + mã `TIX10` | `finalAmount = (ticketAmount + addedFee) - discount`. |
+| TC-43-15 | Kiểm tra `paid_date = TODAY` | Đơn hợp lệ bất kỳ | `paidDate = 2026-12-19` khớp `.env`. |
+
+### Nhóm B – Huỷ đơn và Hoàn tiền (`POST /api/orders/{id}/cancel`)
+| Mã TC | Kịch bản | Đầu vào / Điều kiện | Kết quả mong đợi |
+|---|---|---|---|
+| TC-43-16 | `PENDING` đủ điều kiện (`>= 3` ngày) | `POST /api/orders/1/cancel` (Event 1 `2026-12-22`) | HTTP `200`, `status=CANCELLED`, `refundAmount=0`, `refundedDate=null`. |
+| TC-43-17 | `PAID`, `rescheduled = 0` | `POST /api/orders/14/cancel` (Event 5 `2026-12-31`, `rescheduled=0`) | HTTP `409`. |
+| TC-43-18 | `PAID`, `rescheduled = 1`, `>= 3` ngày (và biên đúng 3 ngày) | `POST /api/orders/3/cancel` (Event 2 `2026-12-26`, `rescheduled=1`, `finalAmount=800000`); unit test biên đúng 3 ngày (`2026-12-22`) | HTTP `200`, `status=CANCELLED`, `refundAmount=finalAmount`, `refundedDate=2026-12-19`. |
+| TC-43-19 | `PAID`, `rescheduled = 1`, dưới 3 ngày | Unit test `eventDate = 2026-12-21` (`TODAY=2026-12-19`), `PAID`, `rescheduled=1` | HTTP `409`. |
+| TC-43-20 | `PAID`, `rescheduled = 1`, đã qua ngày sự kiện | Unit test `eventDate = 2026-12-18`, `PAID`, `rescheduled=1` | HTTP `409`. |
+| TC-43-21 | `CANCELLED` huỷ lại | `POST /api/orders/12/cancel` | HTTP `409`. |
+| TC-43-22 | `refundAmount = finalAmount` (đơn có `TIX10`) | Tạo/thanh toán đơn Event 2 (`rescheduled=1`) với `TIX10` rồi huỷ | `refundAmount` bằng đúng `finalAmount` (không phải `subtotal`). |
+| TC-43-23 | `refunded_date = TODAY` | Kiểm tra DB và API sau TC-43-18 / TC-43-22 | `refunded_date = '2026-12-19'`. |
+| TC-43-24 | Đơn `PAID` đã huỷ không còn giữ chỗ | Sau khi huỷ `#3` (Event 2 `STANDARD`, 2 vé), kiểm tra sức chứa giải phóng | `held_qty` giảm 2 vé, tạo đơn mới lấp đầy sức chứa thành công. |
+| TC-43-25 | Lịch sử hoàn tiền `order_refund_history` | Truy vấn MySQL sau TC-43-18 | Có đúng 1 bản ghi `order_id=3`, `refund_amount=800000`, `refunded_date='2026-12-19'`. |
+
+### Nhóm C – Báo cáo bán vé (`GET /api/reports/sales`)
+| Mã TC | Kịch bản | Đầu vào | Kết quả mong đợi |
+|---|---|---|---|
+| TC-43-26 | Khoảng ngày hợp lệ (`init.sql` 2026-12-01..2026-12-31) | `from=2026-12-01&to=2026-12-31` | HTTP `200`, `totalPaidOrders=8`, `discountedOrders=4`, `discountUsageRate=50`, `totalRevenue=9385000`. |
+| TC-43-27 | Thiếu `from` | `?to=2026-12-31` | HTTP `400`. |
+| TC-43-28 | Thiếu `to` | `?from=2026-12-01` | HTTP `400`. |
+| TC-43-29 | `from > to` | `?from=2026-12-20&to=2026-12-10` | HTTP `400`. |
+| TC-43-30 | Ngày sai định dạng | `?from=19-12-2026&to=2026-12-31` | HTTP `400`. |
+| TC-43-31 | Ngày không tồn tại | `?from=2026-02-30&to=2026-12-31` | HTTP `400`. |
+| TC-43-32..35 | Chỉ tính `PAID` trong `[from, to]` | Lọc `?from=2026-12-15&to=2026-12-18` (gồm #3, #14, #15, #21); sau khi huỷ `#3` thì `#3` không còn tính | Không tính `PENDING`, không tính `CANCELLED`, không lấy đơn ngoài khoảng. |
+| TC-43-36..38 | Làm tròn `discountUsageRate` (2/3 → 67%) | Thanh toán thêm đơn để có 2/3 dùng mã trong khoảng ngày (hoặc unit test `2/3`) | `discountUsageRate = 67`. |
+| TC-43-39 | Không có đơn trong khoảng ngày | `?from=2026-01-01&to=2026-01-31` | HTTP `200`, `totalPaidOrders=0`, `discountedOrders=0`, `discountUsageRate=0`, `totalRevenue=0`. |
+| TC-43-40 | `totalRevenue` bằng tổng `finalAmount` | Đối chiếu tổng `finalAmount` trong MySQL | Khớp chính xác `totalRevenue`. |
+
+### Nhóm D – Frontend (`http://localhost:5173`)
+| Mã TC | Kịch bản | Kết quả mong đợi |
+|---|---|---|
+| TC-43-41..45 | Mở modal thanh toán, nhập `TIX10` / không mã, hiển thị kết quả hoặc lỗi | Chỉ đơn `PENDING` có nút `Thanh toán`; hiển thị đúng `ticketAmount`, `addedFee`, `subtotal`, dự kiến giảm giá & `finalAmount`; cập nhật trạng thái/số tiền khi thành công; giữ nguyên `PENDING` nếu API lỗi. |
+| TC-43-46..47 | Huỷ đơn `PAID` thuộc sự kiện đổi giờ (`rescheduled=1`) | Chỉ hiện nút `Huỷ` cho `PAID` khi `rescheduled=1` và `>= 3` ngày; xác nhận → hiển thị `refundAmount` & `refundedDate`, đổi trạng thái `Đã huỷ`. |
+| TC-43-48..50 | Khu vực Báo cáo bán vé (`from`, `to`, `Xem báo cáo`) | Chặn ngày rỗng / `from > to`, hiển thị loading khi gọi API, hiển thị lỗi API nếu có, hiển thị 4 chỉ số từ `/api/reports/sales`. |
+
+### Nhóm E – Toàn vẹn dữ liệu & Đồng thời
+| Mã TC | Kịch bản | Kết quả mong đợi |
+|---|---|---|
+| TC-43-51 | Thanh toán thất bại (`400`/`409`) | Trạng thái giữ nguyên `PENDING`, `paid_date = NULL`, `final_amount = 0`. |
+| TC-43-52 | Hai request thanh toán đồng thời cùng 1 đơn | Gửi 2 request `POST /api/orders/2/pay` song song → đúng `1` request `200` và `1` request `409`. |
+| TC-43-53 | Huỷ đơn `PAID` thất bại (`409`) | `refund_amount` giữ `0`, `refunded_date` giữ `NULL`, không ghi `order_refund_history`. |
+| TC-43-54 | Không làm thay đổi dữ liệu lịch sử thêm vé Task 4.2 | Dữ liệu trong `order_ticket_addition_history` giữ nguyên sau thanh toán/huỷ/báo cáo. |
+| TC-43-55..56 | Báo cáo không đếm trùng; reset `init.sql` khởi động lại hoạt động bình thường | Hibernate tự tạo lại `refunded_date`, `order_ticket_addition_history`, `order_refund_history` sau khi chạy `init.sql`. |

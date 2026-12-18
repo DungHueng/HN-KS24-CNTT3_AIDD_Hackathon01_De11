@@ -159,3 +159,61 @@ Kế hoạch chia nhỏ công việc cho **Task 1** (Sửa lỗi phân trang, l�
   - Sửa: `backend/src/test/java/com/eventtix/service/TicketOrderServiceTest.java`
   - Sửa: `backend/src/test/java/com/eventtix/controller/TicketOrderControllerTest.java`
 - **Điều kiện hoàn thành**: Tất cả test case Nhóm A–H (45 test case) đều PASS và được đối chiếu trên MySQL thực tế.
+
+---
+
+## Kế hoạch triển khai Task 4.3 – Thanh toán có mã giảm giá `TIX10`, hoàn tiền sự kiện đổi giờ và báo cáo bán vé
+
+### Thứ tự thực hiện Task 4.3 (theo 10 phần)
+
+1. **Phần 1**: Đọc lại code Task 4.1 & 4.2, phân tích yêu cầu, ghi quyết định tự chọn vào `business-spec.md`, cập nhật `implementation-plan.md` và `test-plan.md`.
+2. **Phần 2**: Thiết kế và bổ sung database (`TicketOrder.refundedDate`, Entity `OrderRefundHistory`, `OrderRefundHistoryRepository`).
+3. **Phần 3**: Triển khai Backend thanh toán (`PayOrderRequest`, `TicketOrderService.payOrder`, `POST /api/orders/{orderId}/pay`).
+4. **Phần 4**: Triển khai logic huỷ đơn `PAID` và hoàn tiền cho sự kiện đổi giờ trong `TicketOrderService.cancelOrder`.
+5. **Phần 5**: Triển khai Backend báo cáo bán vé (`SalesReportAggregate`, `TicketOrderRepository.aggregateSalesReport`, `ReportController`, `GET /api/reports/sales`).
+6. **Phần 6**: Viết và chạy bộ test Backend (Unit test JUnit 5 + MockMvc cho thanh toán, hoàn tiền, báo cáo).
+7. **Phần 7**: Triển khai giao diện thanh toán (nút + modal + dự kiến giảm giá `TIX10`) và huỷ đơn `PAID` đổi giờ trên React Frontend.
+8. **Phần 8**: Triển khai giao diện báo cáo bán vé (`from`/`to`, validation, loading, lỗi API, 4 chỉ số tổng hợp).
+9. **Phần 9**: Kiểm thử tích hợp toàn hệ thống (Backend + MySQL `init.sql` + đồng thời thanh toán trùng + React Vite proxy).
+10. **Phần 10**: Review code, kiểm tra bảo mật / `.gitignore` / `git diff` và commit.
+
+### Chi tiết từng nhóm công việc Task 4.3
+
+#### Task 4.3.1 – Bổ sung Database & Entity (`Phần 2`)
+- **Mục tiêu**: Bổ sung `refundedDate` (`refunded_date DATE NULL`) vào `TicketOrder`, tạo bảng lịch sử hoàn tiền `order_refund_history` (`id`, `order_id` FK + index, `refund_amount`, `refunded_date`, `reason`) qua Hibernate `ddl-auto=update`.
+- **Tệp dự kiến thay đổi**:
+  - Sửa: `backend/src/main/java/com/eventtix/model/TicketOrder.java`
+  - Tạo mới: `backend/src/main/java/com/eventtix/model/OrderRefundHistory.java`
+  - Tạo mới: `backend/src/main/java/com/eventtix/repository/OrderRefundHistoryRepository.java`
+- **Điều kiện hoàn thành**: Biên dịch sạch; khi khởi động sau `init.sql`, bảng `ticket_orders` có cột `refunded_date` và bảng `order_refund_history` được tạo đầy đủ FK + index.
+
+#### Task 4.3.2 – Thanh toán, Huỷ đơn `PAID` và Báo cáo (`Phần 3, 4, 5`)
+- **Mục tiêu**:
+  - `POST /api/orders/{orderId}/pay`: kiểm tra `PENDING`, `eventDate >= TODAY`, `subtotal = ticketAmount + addedFee`, `TIX10` phân biệt hoa thường & `quantity >= 2`, `discount = min(floor(subtotal * 10%), 150000)`, khoá bi quan chống thanh toán trùng.
+  - `POST /api/orders/{id}/cancel`: giữ nguyên huỷ `PENDING`, bổ sung huỷ `PAID` khi `rescheduled = 1` và `eventDate - TODAY >= 3`, hoàn `100% finalAmount`, lưu `refundedDate = TODAY` và `OrderRefundHistory`.
+  - `GET /api/reports/sales?from=&to=`: kiểm tra tham số ngày chặt chẽ (`400`), truy vấn aggregate từ DB chỉ tính đơn `PAID` trong `[from, to]`.
+- **Tệp dự kiến thay đổi**:
+  - Tạo mới: `backend/src/main/java/com/eventtix/dto/PayOrderRequest.java`
+  - Tạo mới: `backend/src/main/java/com/eventtix/dto/SalesReportAggregate.java`
+  - Tạo mới: `backend/src/main/java/com/eventtix/controller/ReportController.java`
+  - Sửa: `backend/src/main/java/com/eventtix/repository/TicketOrderRepository.java`
+  - Sửa: `backend/src/main/java/com/eventtix/service/TicketOrderService.java`
+  - Sửa: `backend/src/main/java/com/eventtix/controller/TicketOrderController.java`
+- **Điều kiện hoàn thành**: Đáp ứng toàn bộ Nhóm A–C và E trong `docs/test-plan.md`, không làm hỏng Task 4.1 và 4.2.
+
+#### Task 4.3.3 – Kiểm thử Backend (`Phần 6`)
+- **Tệp dự kiến thay đổi**:
+  - Sửa: `backend/src/test/java/com/eventtix/service/TicketOrderServiceTest.java`
+  - Sửa: `backend/src/test/java/com/eventtix/controller/TicketOrderControllerTest.java`
+  - Tạo mới: `backend/src/test/java/com/eventtix/controller/ReportControllerTest.java` (hoặc gộp trong `TicketOrderControllerTest`)
+- **Điều kiện hoàn thành**: `.\gradlew.bat test` đạt `100%` PASS.
+
+#### Task 4.3.4 – Frontend Thanh toán, Huỷ đơn `PAID` và Báo cáo (`Phần 7 & 8`)
+- **Tệp dự kiến thay đổi**:
+  - Sửa: `frontend/src/api/ordersApi.js`
+  - Sửa: `frontend/src/App.jsx`
+  - Sửa: `frontend/src/styles.css`
+- **Điều kiện hoàn thành**: `npm run build` thành công; UI có nút & modal `Thanh toán` (`PENDING`), nút `Huỷ` cho `PAID` đổi giờ `>= 3` ngày (hiển thị tiền & ngày hoàn), khu vực `Báo cáo bán vé` với `from`/`to`, validation, loading, lỗi API và 4 chỉ số tổng hợp từ API.
+
+#### Task 4.3.5 – Kiểm thử tích hợp toàn hệ thống & Commit (`Phần 9 & 10`)
+- **Cách kiểm thử**: Nạp lại `init.sql`, chạy Backend + Frontend, kiểm thử API thanh toán/huỷ-hoàn tiền/báo cáo/đồng thời thanh toán trùng và đối chiếu MySQL thực tế, sau đó review `git diff` và commit.

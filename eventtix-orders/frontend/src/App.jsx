@@ -6,7 +6,9 @@ import {
   fetchEvents,
   fetchHealth,
   fetchOrders,
+  fetchSalesReport,
   fetchTicketAdditionHistory,
+  payOrder,
 } from "./api/ordersApi";
 
 const INITIAL_FORM = {
@@ -28,6 +30,7 @@ const TICKET_TYPE_LABELS = {
 };
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MAX_TIX10_DISCOUNT = 150000;
 
 const money = (value) => `${Number(value || 0).toLocaleString("vi-VN")} VND`;
 
@@ -36,11 +39,21 @@ function parseIsoDateUtc(dateText) {
     return null;
   }
   const [year, month, day] = dateText.split("-").map(Number);
-  return Date.UTC(year, month - 1, day);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
+    return null;
+  }
+  return dt.getTime();
 }
 
 function canCancelOrder(order, today) {
-  if (!order || order.status !== "PENDING") {
+  if (!order || order.status === "CANCELLED") {
+    return false;
+  }
+  if (order.status === "PAID" && !order.event?.rescheduled) {
+    return false;
+  }
+  if (order.status !== "PENDING" && order.status !== "PAID") {
     return false;
   }
   const todayUtc = parseIsoDateUtc(today);
@@ -63,6 +76,21 @@ function estimateAdditionFee(unitPrice, addedTickets) {
   return fullCount * unitPrice + discountCount * discountedUnit;
 }
 
+function estimatePaymentDiscount(order, rawCode) {
+  if (!order || !rawCode || rawCode.trim() === "") {
+    return { eligible: true, discount: 0, note: "" };
+  }
+  if (rawCode !== "TIX10") {
+    return { eligible: false, discount: 0, note: "Mã giảm giá hợp lệ duy nhất là TIX10 (phân biệt hoa/thường)." };
+  }
+  if (order.quantity < 2) {
+    return { eligible: false, discount: 0, note: "Mã TIX10 yêu cầu đơn có ít nhất 2 vé." };
+  }
+  const subtotal = (order.ticketAmount || 0) + (order.addedFee || 0);
+  const discount = Math.min(Math.floor((subtotal * 10) / 100), MAX_TIX10_DISCOUNT);
+  return { eligible: true, discount, note: "Áp dụng dự kiến TIX10: giảm 10% tối đa 150.000 VND." };
+}
+
 export default function App() {
   const [today, setToday] = useState("...");
   const [events, setEvents] = useState([]);
@@ -77,15 +105,30 @@ export default function App() {
   const [addError, setAddError] = useState("");
   const [addSubmitting, setAddSubmitting] = useState(false);
 
+  const [payTargetOrder, setPayTargetOrder] = useState(null);
+  const [discountCodeInput, setDiscountCodeInput] = useState("");
+  const [payError, setPayError] = useState("");
+  const [paySubmitting, setPaySubmitting] = useState(false);
+
   const [historyOrder, setHistoryOrder] = useState(null);
   const [historyItems, setHistoryItems] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
 
+  const [reportRange, setReportRange] = useState({ from: "", to: "" });
+  const [reportData, setReportData] = useState(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState("");
+
   async function refreshList(nextFilters = filters) {
     try {
       const [healthData, ordersData] = await Promise.all([fetchHealth(), fetchOrders(nextFilters)]);
       setToday(healthData.today);
+      setReportRange((prev) =>
+        prev.from || prev.to || !/^\d{4}-\d{2}-\d{2}$/.test(healthData.today)
+          ? prev
+          : { from: `${healthData.today.slice(0, 7)}-01`, to: healthData.today }
+      );
       setOrders(ordersData.orders);
       setPaging({ page: ordersData.page, totalPages: ordersData.totalPages, totalItems: ordersData.totalItems });
     } catch (err) {
@@ -126,13 +169,23 @@ export default function App() {
   }
 
   async function handleCancel(order) {
-    const confirmed = window.confirm(`Bạn có chắc chắn muốn huỷ đơn #${order.id} của khách "${order.customerName}"?`);
-    if (!confirmed) {
+    const confirmText = order.status === "PAID"
+      ? `Sự kiện "${order.event?.name}" đã đổi giờ. Xác nhận huỷ đơn PAID #${order.id} và hoàn ${money(order.finalAmount)}?`
+      : `Bạn có chắc chắn muốn huỷ đơn #${order.id} của khách "${order.customerName}"?`;
+    if (!window.confirm(confirmText)) {
       return;
     }
     try {
-      await cancelOrder(order.id);
-      setBanner({ type: "ok", text: `Đã huỷ đơn #${order.id}` });
+      const data = await cancelOrder(order.id);
+      const cancelled = data.order;
+      if (cancelled.refundAmount > 0) {
+        setBanner({
+          type: "ok",
+          text: `Đã huỷ đơn #${cancelled.id} · Hoàn tiền: ${money(cancelled.refundAmount)} · Ngày hoàn: ${cancelled.refundedDate}`,
+        });
+      } else {
+        setBanner({ type: "ok", text: `Đã huỷ đơn #${cancelled.id}` });
+      }
       await refreshList();
     } catch (err) {
       setBanner({ type: "err", text: err.message });
@@ -149,6 +202,39 @@ export default function App() {
     setAddOrder(null);
     setAddedTicketsInput("1");
     setAddError("");
+  }
+
+  function openPayModal(order) {
+    setPayTargetOrder(order);
+    setDiscountCodeInput("");
+    setPayError("");
+  }
+
+  function closePayModal() {
+    setPayTargetOrder(null);
+    setDiscountCodeInput("");
+    setPayError("");
+  }
+
+  async function handlePaySubmit(event) {
+    event.preventDefault();
+    if (!payTargetOrder) return;
+    setPaySubmitting(true);
+    setPayError("");
+    try {
+      const data = await payOrder(payTargetOrder.id, discountCodeInput);
+      setBanner({
+        type: "ok",
+        text: `Đã thanh toán đơn #${data.order.id} · Tổng trả: ${money(data.finalAmount)} (Giảm: ${money(data.discount)}) · Ngày: ${data.paidDate}`,
+      });
+      closePayModal();
+      await refreshList();
+    } catch (err) {
+      setPayError(err.message);
+      setBanner({ type: "err", text: err.message });
+    } finally {
+      setPaySubmitting(false);
+    }
   }
 
   async function loadHistory(order) {
@@ -209,6 +295,33 @@ export default function App() {
     }
   }
 
+  async function handleViewReport(event) {
+    event.preventDefault();
+    setReportError("");
+
+    const fromUtc = parseIsoDateUtc(reportRange.from);
+    const toUtc = parseIsoDateUtc(reportRange.to);
+    if (fromUtc === null || toUtc === null) {
+      setReportError("Vui lòng chọn đầy đủ ngày bắt đầu và ngày kết thúc hợp lệ (YYYY-MM-DD).");
+      return;
+    }
+    if (fromUtc > toUtc) {
+      setReportError("Ngày bắt đầu (from) không được lớn hơn ngày kết thúc (to).");
+      return;
+    }
+
+    setReportLoading(true);
+    try {
+      const data = await fetchSalesReport(reportRange.from, reportRange.to);
+      setReportData(data);
+    } catch (err) {
+      setReportData(null);
+      setReportError(err.message);
+    } finally {
+      setReportLoading(false);
+    }
+  }
+
   function changeFilter(field, value) {
     const next = { ...filters, [field]: value, page: field === "page" ? value : 1 };
     setFilters(next);
@@ -219,6 +332,10 @@ export default function App() {
   const previewValid = parsedPreviewTickets !== null && parsedPreviewTickets >= 1 && parsedPreviewTickets <= 6;
   const addUnitPrice = addOrder ? getTicketUnitPrice(addOrder) : 0;
   const estimatedFee = addOrder && previewValid ? estimateAdditionFee(addUnitPrice, parsedPreviewTickets) : null;
+
+  const paySubtotal = payTargetOrder ? (payTargetOrder.ticketAmount || 0) + (payTargetOrder.addedFee || 0) : 0;
+  const payPreview = payTargetOrder ? estimatePaymentDiscount(payTargetOrder, discountCodeInput) : null;
+  const payEstimatedFinal = payPreview ? Math.max(paySubtotal - payPreview.discount, 0) : paySubtotal;
 
   return (
     <div>
@@ -287,9 +404,8 @@ export default function App() {
               <th>Khách</th>
               <th>Loại vé</th>
               <th>Số vé</th>
-              <th>Phí thêm</th>
               <th>Tạm tính</th>
-              <th>Lần thêm</th>
+              <th>Thanh toán / Hoàn</th>
               <th>Trạng thái</th>
               <th>Thao tác</th>
             </tr>
@@ -297,40 +413,73 @@ export default function App() {
           <tbody>
             {orders.length === 0 ? (
               <tr>
-                <td colSpan={11} className="empty">Không có đơn vé phù hợp.</td>
+                <td colSpan={10} className="empty">Không có đơn vé phù hợp.</td>
               </tr>
             ) : (
-              orders.map((order) => (
-                <tr key={order.id}>
-                  <td>{order.id}</td>
-                  <td>{order.event?.name}</td>
-                  <td>{order.event?.eventDate}</td>
-                  <td>{order.customerName}</td>
-                  <td>{order.ticketType}</td>
-                  <td>{order.quantity}</td>
-                  <td>{money(order.addedFee)}</td>
-                  <td>{money(order.ticketAmount + order.addedFee)}</td>
-                  <td>{order.addCount}/2</td>
-                  <td>{STATUS_LABELS[order.status] || order.status}</td>
-                  <td>
-                    <div className="actions-cell">
-                      {order.status === "PENDING" && (
-                        <button type="button" className="small" onClick={() => openAddTicketsModal(order)}>
-                          Thêm vé
-                        </button>
+              orders.map((order) => {
+                const subtotal = (order.ticketAmount || 0) + (order.addedFee || 0);
+                return (
+                  <tr key={order.id}>
+                    <td>{order.id}</td>
+                    <td>
+                      {order.event?.name}
+                      {order.event?.rescheduled && <div className="sub-note">Đã đổi giờ</div>}
+                    </td>
+                    <td>{order.event?.eventDate}</td>
+                    <td>{order.customerName}</td>
+                    <td>{order.ticketType}</td>
+                    <td>
+                      {order.quantity}
+                      <div className="sub-note">Thêm: {order.addCount}/2</div>
+                    </td>
+                    <td>
+                      {money(subtotal)}
+                      {order.addedFee > 0 && <div className="sub-note">Phí thêm: {money(order.addedFee)}</div>}
+                    </td>
+                    <td>
+                      {order.status === "PAID" && (
+                        <div>
+                          <strong>{money(order.finalAmount)}</strong>
+                          <div className="sub-note">
+                            {order.discount > 0 ? `${order.discountCode} (-${money(order.discount)})` : "Không mã"} · {order.paidDate}
+                          </div>
+                        </div>
                       )}
-                      <button type="button" className="secondary small" onClick={() => loadHistory(order)}>
-                        Lịch sử
-                      </button>
-                      {canCancelOrder(order, today) && (
-                        <button type="button" className="danger small" onClick={() => handleCancel(order)}>
-                          Huỷ
-                        </button>
+                      {order.status === "CANCELLED" && order.refundAmount > 0 && (
+                        <div className="refund-note">
+                          Hoàn: {money(order.refundAmount)}
+                          <div className="sub-note">Ngày hoàn: {order.refundedDate || "—"}</div>
+                        </div>
                       )}
-                    </div>
-                  </td>
-                </tr>
-              ))
+                      {order.status === "PENDING" && <span className="muted">—</span>}
+                      {order.status === "CANCELLED" && order.refundAmount === 0 && <span className="muted">—</span>}
+                    </td>
+                    <td>{STATUS_LABELS[order.status] || order.status}</td>
+                    <td>
+                      <div className="actions-cell">
+                        {order.status === "PENDING" && (
+                          <>
+                            <button type="button" className="small" onClick={() => openPayModal(order)}>
+                              Thanh toán
+                            </button>
+                            <button type="button" className="small" onClick={() => openAddTicketsModal(order)}>
+                              Thêm vé
+                            </button>
+                          </>
+                        )}
+                        <button type="button" className="secondary small" onClick={() => loadHistory(order)}>
+                          Lịch sử
+                        </button>
+                        {canCancelOrder(order, today) && (
+                          <button type="button" className="danger small" onClick={() => handleCancel(order)}>
+                            Huỷ
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -346,6 +495,114 @@ export default function App() {
           </button>
         </div>
       </div>
+
+      <div className="card">
+        <h3>Báo cáo bán vé theo ngày thanh toán</h3>
+        <form className="filter-row" onSubmit={handleViewReport}>
+          <label>
+            Từ ngày{" "}
+            <input
+              type="date"
+              aria-label="Từ ngày"
+              value={reportRange.from}
+              onChange={(e) => {
+                setReportRange({ ...reportRange, from: e.target.value });
+                setReportError("");
+              }}
+            />
+          </label>
+          <label>
+            Đến ngày{" "}
+            <input
+              type="date"
+              aria-label="Đến ngày"
+              value={reportRange.to}
+              onChange={(e) => {
+                setReportRange({ ...reportRange, to: e.target.value });
+                setReportError("");
+              }}
+            />
+          </label>
+          <button type="submit" disabled={reportLoading}>
+            {reportLoading ? "Đang tải..." : "Xem báo cáo"}
+          </button>
+        </form>
+        {reportError && <div className="banner err">{reportError}</div>}
+        {reportLoading && <div className="muted">Đang tải dữ liệu báo cáo...</div>}
+        {!reportLoading && reportData && (
+          <>
+            {reportData.totalPaidOrders === 0 && (
+              <div className="muted" style={{ marginBottom: "10px" }}>
+                Không có đơn đã thanh toán trong khoảng {reportData.from} → {reportData.to}.
+              </div>
+            )}
+            <div className="report-grid">
+              <div className="stat-box">
+                <div className="stat-label">Tổng đơn đã thanh toán</div>
+                <div className="stat-value">{reportData.totalPaidOrders}</div>
+              </div>
+              <div className="stat-box">
+                <div className="stat-label">Số đơn dùng mã giảm giá</div>
+                <div className="stat-value">{reportData.discountedOrders}</div>
+              </div>
+              <div className="stat-box">
+                <div className="stat-label">Tỷ lệ dùng mã</div>
+                <div className="stat-value">{reportData.discountUsageRate}%</div>
+              </div>
+              <div className="stat-box">
+                <div className="stat-label">Tổng doanh thu</div>
+                <div className="stat-value">{money(reportData.totalRevenue)}</div>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {payTargetOrder && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Thanh toán đơn vé">
+          <div className="modal-card">
+            <div className="modal-header">
+              <h3>Thanh toán – Đơn #{payTargetOrder.id}</h3>
+              <button type="button" className="secondary small" onClick={closePayModal}>Đóng</button>
+            </div>
+            <div className="detail-grid">
+              <div><strong>Sự kiện:</strong> {payTargetOrder.event?.name} ({payTargetOrder.event?.eventDate})</div>
+              <div><strong>Khách hàng:</strong> {payTargetOrder.customerName}</div>
+              <div><strong>Loại vé / SL:</strong> {payTargetOrder.ticketType} × {payTargetOrder.quantity}</div>
+              <div><strong>Tiền vé gốc:</strong> {money(payTargetOrder.ticketAmount)}</div>
+              <div><strong>Phí thêm vé:</strong> {money(payTargetOrder.addedFee)}</div>
+              <div><strong>Tạm tính (Subtotal):</strong> {money(paySubtotal)}</div>
+            </div>
+            {payError && <div className="banner err">{payError}</div>}
+            <form onSubmit={handlePaySubmit} className="modal-form">
+              <label>
+                Mã giảm giá (tuỳ chọn)
+                <input
+                  placeholder="Nhập TIX10 hoặc để trống"
+                  value={discountCodeInput}
+                  onChange={(e) => {
+                    setDiscountCodeInput(e.target.value);
+                    setPayError("");
+                  }}
+                />
+              </label>
+              <div className="estimate-box">
+                <div><strong>Giảm giá dự kiến:</strong> {money(payPreview?.discount || 0)}</div>
+                <div><strong>Thành tiền dự kiến (finalAmount):</strong> {money(payEstimatedFinal)}</div>
+                {payPreview?.note && (
+                  <div className={payPreview.eligible ? "hint" : "hint err-text"}>{payPreview.note}</div>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button type="button" className="secondary" onClick={closePayModal}>Huỷ bỏ</button>
+                <button type="submit" disabled={paySubmitting}>
+                  {paySubmitting ? "Đang thanh toán..." : "Xác nhận thanh toán"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {addOrder && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Thêm vé vào đơn">

@@ -8,13 +8,17 @@ import static org.mockito.Mockito.*;
 import com.eventtix.config.SystemDateProvider;
 import com.eventtix.dto.AddTicketsRequest;
 import com.eventtix.dto.CreateOrderRequest;
+import com.eventtix.dto.PayOrderRequest;
+import com.eventtix.dto.SalesReportAggregate;
 import com.eventtix.exception.ApiException;
 import com.eventtix.model.Event;
+import com.eventtix.model.OrderRefundHistory;
 import com.eventtix.model.OrderStatus;
 import com.eventtix.model.OrderTicketAdditionHistory;
 import com.eventtix.model.TicketOrder;
 import com.eventtix.model.TicketType;
 import com.eventtix.repository.EventRepository;
+import com.eventtix.repository.OrderRefundHistoryRepository;
 import com.eventtix.repository.OrderTicketAdditionHistoryRepository;
 import com.eventtix.repository.TicketOrderRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -47,13 +51,17 @@ class TicketOrderServiceTest {
   @Mock
   private OrderTicketAdditionHistoryRepository additionHistoryRepository;
 
+  @Mock
+  private OrderRefundHistoryRepository refundHistoryRepository;
+
   private TicketOrderService service;
   private final ObjectMapper objectMapper = new ObjectMapper();
 
   @BeforeEach
   void setUp() {
     SystemDateProvider dateProvider = new SystemDateProvider("2026-12-19");
-    service = new TicketOrderService(orderRepository, eventRepository, additionHistoryRepository, dateProvider);
+    service = new TicketOrderService(
+        orderRepository, eventRepository, additionHistoryRepository, refundHistoryRepository, dateProvider);
   }
 
   private Event sampleEvent(Long id, LocalDate eventDate, int stdCap, int vipCap) {
@@ -84,6 +92,14 @@ class TicketOrderServiceTest {
   private AddTicketsRequest addReq(int count) {
     AddTicketsRequest req = new AddTicketsRequest();
     req.setAddedTickets(IntNode.valueOf(count));
+    return req;
+  }
+
+  private PayOrderRequest payReq(String code) {
+    PayOrderRequest req = new PayOrderRequest();
+    if (code != null) {
+      req.setDiscountCode(TextNode.valueOf(code));
+    }
     return req;
   }
 
@@ -373,5 +389,163 @@ class TicketOrderServiceTest {
     Map<String, Object> result = service.getTicketAdditionHistory(7L);
     assertEquals(7L, result.get("orderId"));
     assertEquals(List.of(), result.get("history"));
+  }
+
+  @Test
+  void payOrder_withoutCodeAndWhitespaceAndWithTix10Cap_computesExactAmounts() {
+    Event futureEvent = sampleEvent(5L, LocalDate.of(2026, 12, 31), 25, 6);
+    TicketOrder order20 = sampleOrder(20L, futureEvent, TicketType.STANDARD, OrderStatus.PENDING, 4);
+    order20.setTicketAmount(400_000);
+    order20.setAddedFee(400_000);
+
+    when(orderRepository.findEventIdById(20L)).thenReturn(Optional.of(5L));
+    when(eventRepository.findByIdForUpdate(5L)).thenReturn(Optional.of(futureEvent));
+    when(orderRepository.findByIdForUpdate(20L)).thenReturn(Optional.of(order20));
+    when(orderRepository.save(any(TicketOrder.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    Map<String, Object> res20 = service.payOrder(20L, payReq("TIX10"));
+    assertEquals(800_000, res20.get("subtotal"));
+    assertEquals("TIX10", res20.get("discountCode"));
+    assertEquals(80_000, res20.get("discount"));
+    assertEquals(720_000, res20.get("finalAmount"));
+    assertEquals(LocalDate.of(2026, 12, 19), res20.get("paidDate"));
+    assertEquals(OrderStatus.PAID, order20.getStatus());
+
+    TicketOrder order7 = sampleOrder(7L, futureEvent, TicketType.STANDARD, OrderStatus.PENDING, 6);
+    order7.setTicketAmount(3_000_000);
+    when(orderRepository.findEventIdById(7L)).thenReturn(Optional.of(5L));
+    when(orderRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(order7));
+
+    Map<String, Object> res7 = service.payOrder(7L, payReq("TIX10"));
+    assertEquals(150_000, res7.get("discount"));
+    assertEquals(2_850_000, res7.get("finalAmount"));
+
+    TicketOrder todayOrder = sampleOrder(13L, sampleEvent(3L, LocalDate.of(2026, 12, 19), 30, 8), TicketType.VIP, OrderStatus.PENDING, 1);
+    todayOrder.setTicketAmount(350_000);
+    when(orderRepository.findEventIdById(13L)).thenReturn(Optional.of(3L));
+    when(eventRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(todayOrder.getEvent()));
+    when(orderRepository.findByIdForUpdate(13L)).thenReturn(Optional.of(todayOrder));
+
+    Map<String, Object> resToday = service.payOrder(13L, payReq("   "));
+    assertNull(resToday.get("discountCode"));
+    assertEquals(0, resToday.get("discount"));
+    assertEquals(350_000, resToday.get("finalAmount"));
+    assertEquals(OrderStatus.PAID, todayOrder.getStatus());
+  }
+
+  @Test
+  void payOrder_rejectsInvalidCodesPastEventAndNonPending() {
+    Event futureEvent = sampleEvent(5L, LocalDate.of(2026, 12, 31), 25, 6);
+    Event pastEvent = sampleEvent(6L, LocalDate.of(2026, 12, 17), 20, 5);
+
+    TicketOrder singleQty = sampleOrder(13L, futureEvent, TicketType.STANDARD, OrderStatus.PENDING, 1);
+    when(orderRepository.findEventIdById(13L)).thenReturn(Optional.of(5L));
+    when(eventRepository.findByIdForUpdate(5L)).thenReturn(Optional.of(futureEvent));
+    when(orderRepository.findByIdForUpdate(13L)).thenReturn(Optional.of(singleQty));
+
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.payOrder(13L, payReq("TIX10"))).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.payOrder(13L, payReq("tix10"))).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.payOrder(13L, payReq("VIP10"))).getStatus());
+
+    PayOrderRequest nonString = new PayOrderRequest();
+    nonString.setDiscountCode(IntNode.valueOf(10));
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.payOrder(13L, nonString)).getStatus());
+
+    TicketOrder pastOrder = sampleOrder(11L, pastEvent, TicketType.STANDARD, OrderStatus.PENDING, 3);
+    when(orderRepository.findEventIdById(11L)).thenReturn(Optional.of(6L));
+    when(eventRepository.findByIdForUpdate(6L)).thenReturn(Optional.of(pastEvent));
+    when(orderRepository.findByIdForUpdate(11L)).thenReturn(Optional.of(pastOrder));
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.payOrder(11L, payReq(null))).getStatus());
+
+    TicketOrder paidOrder = sampleOrder(3L, futureEvent, TicketType.STANDARD, OrderStatus.PAID, 2);
+    when(orderRepository.findEventIdById(3L)).thenReturn(Optional.of(5L));
+    when(orderRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(paidOrder));
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.payOrder(3L, null)).getStatus());
+  }
+
+  @Test
+  void cancelOrder_paidOrderRulesForRescheduledAndDates() {
+    Event rescheduled3Days = sampleEvent(2L, LocalDate.of(2026, 12, 22), 15, 5);
+    rescheduled3Days.setRescheduled(true);
+    TicketOrder paidResched = sampleOrder(3L, rescheduled3Days, TicketType.STANDARD, OrderStatus.PAID, 2);
+    paidResched.setFinalAmount(720_000);
+
+    when(orderRepository.findEventIdById(3L)).thenReturn(Optional.of(2L));
+    when(eventRepository.findByIdForUpdate(2L)).thenReturn(Optional.of(rescheduled3Days));
+    when(orderRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(paidResched));
+    when(orderRepository.save(any(TicketOrder.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(refundHistoryRepository.save(any(OrderRefundHistory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+    TicketOrder cancelled = service.cancelOrder(3L);
+    assertEquals(OrderStatus.CANCELLED, cancelled.getStatus());
+    assertEquals(720_000, cancelled.getRefundAmount());
+    assertEquals(LocalDate.of(2026, 12, 19), cancelled.getRefundedDate());
+
+    ArgumentCaptor<OrderRefundHistory> histCaptor = ArgumentCaptor.forClass(OrderRefundHistory.class);
+    verify(refundHistoryRepository).save(histCaptor.capture());
+    assertEquals(720_000, histCaptor.getValue().getRefundAmount());
+    assertEquals(LocalDate.of(2026, 12, 19), histCaptor.getValue().getRefundedDate());
+
+    Event nonRescheduled = sampleEvent(5L, LocalDate.of(2026, 12, 31), 25, 6);
+    nonRescheduled.setRescheduled(false);
+    TicketOrder paidNonResched = sampleOrder(14L, nonRescheduled, TicketType.VIP, OrderStatus.PAID, 2);
+    when(orderRepository.findEventIdById(14L)).thenReturn(Optional.of(5L));
+    when(eventRepository.findByIdForUpdate(5L)).thenReturn(Optional.of(nonRescheduled));
+    when(orderRepository.findByIdForUpdate(14L)).thenReturn(Optional.of(paidNonResched));
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.cancelOrder(14L)).getStatus());
+
+    Event rescheduled2Days = sampleEvent(4L, LocalDate.of(2026, 12, 21), 12, 4);
+    rescheduled2Days.setRescheduled(true);
+    TicketOrder paidTooLate = sampleOrder(10L, rescheduled2Days, TicketType.VIP, OrderStatus.PAID, 2);
+    when(orderRepository.findEventIdById(10L)).thenReturn(Optional.of(4L));
+    when(eventRepository.findByIdForUpdate(4L)).thenReturn(Optional.of(rescheduled2Days));
+    when(orderRepository.findByIdForUpdate(10L)).thenReturn(Optional.of(paidTooLate));
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.cancelOrder(10L)).getStatus());
+  }
+
+  @Test
+  void getSalesReport_validatesParamsAndComputesRoundedUsageRate() {
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getSalesReport(null, "2026-12-31")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getSalesReport("2026-12-01", "")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getSalesReport("2026-02-30", "2026-12-31")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getSalesReport("19-12-2026", "2026-12-31")).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getSalesReport("2026-12-20", "2026-12-10")).getStatus());
+
+    when(orderRepository.aggregateSalesReport(LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 31)))
+        .thenReturn(new SalesReportAggregate() {
+          @Override public long getTotalPaidOrders() { return 3L; }
+          @Override public long getDiscountedOrders() { return 2L; }
+          @Override public long getTotalRevenue() { return 4_500_000L; }
+        });
+
+    Map<String, Object> report = service.getSalesReport("2026-12-01", "2026-12-31");
+    assertEquals(3L, report.get("totalPaidOrders"));
+    assertEquals(2L, report.get("discountedOrders"));
+    assertEquals(67L, report.get("discountUsageRate"));
+    assertEquals(4_500_000L, report.get("totalRevenue"));
+
+    when(orderRepository.aggregateSalesReport(LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 31)))
+        .thenReturn(new SalesReportAggregate() {
+          @Override public long getTotalPaidOrders() { return 0L; }
+          @Override public long getDiscountedOrders() { return 0L; }
+          @Override public long getTotalRevenue() { return 0L; }
+        });
+
+    Map<String, Object> emptyReport = service.getSalesReport("2026-01-01", "2026-01-31");
+    assertEquals(0L, emptyReport.get("discountUsageRate"));
+    assertEquals(0L, emptyReport.get("totalRevenue"));
   }
 }
